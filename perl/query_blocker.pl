@@ -1,10 +1,13 @@
+# SPDX-FileCopyrightText: 2009-2014 rettub <rettub@gmx.net>
+# SPDX-FileCopyrightText: 2011-2026 nils_2 <weechatter@arcor.de>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
 # -----------------------------------------------------------------------------
 #
 # query_blocker.pl - Simple blocker for private messages (i.e. spam).
 #
 # -----------------------------------------------------------------------------
-# Copyright (c) 2009-2014 by rettub <rettub@gmx.net>
-# Copyright (c) 2011-2025 by nils_2 <weechatter@arcor.de>
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -22,7 +25,7 @@
 # -----------------------------------------------------------------------------
 #
 # Simple IRC query blocker.
-# - requires WeeChat 0.4.2 or newer
+# - requires WeeChat 2.9 or newer
 # - suggests perl script newsbar
 #
 # Got inspiration from (xchat script):
@@ -38,6 +41,28 @@
 #
 # -----------------------------------------------------------------------------
 # History:
+# 2026-12-13: nils_2@libera.#weechat
+#     version 1.9:
+#     FIX: '/msg nick text' (without -server) adds nick to whitelist again
+#     FIX: options of /msg and /query (-server <name>, -noswitch) are no longer taken as nick,
+#          server names with '-' or '.' work, channels and bouncer modules (*status) are not whitelisted
+#     FIX: server names with a dot (irc.libera.chat.nick): entries are split at the last dot
+#     FIX: 'del nick' without server uses the server of the current buffer (like 'add')
+#     FIX: auto message is sent only once per nick, plus a global limit (new option auto_message_rate)
+#     FIX: counter of blocked messages was reset with show_first_message_only = off
+#     FIX: empty lines and CRLF in whitelist files no longer unload the script; a wrong entry is skipped
+#     FIX: 'reload' forgets nicks removed from the file
+#     FIX: invalid value for block_queries created a wrong option
+#     FIX: relative file names (ignore_auto_message) are relative to the WeeChat config directory
+#     FIX: messages from bouncer modules (*status) pass, CTCP requests (VERSION, PING, ...) are handled
+#          by WeeChat as usual, DCC offers from blocked nicks are dropped without auto message
+#     FIX: ignore_auto_message only suppresses the auto message, as described (queries were dropped silently)
+#     FIX: case-insensitive option values, wrong parenthesis in buffer_closing_cb,
+#          msgbuffer set to a buffer name showed the wrong server, minimum WeeChat version 2.9
+#     ADD: variables ${nick} and ${server} in auto_message and auto_message_prefix,
+#          e.g. a different message per network with ${if:...}
+#     IMP: use modifier irc_in2_privmsg (valid UTF-8), SPDX copyright and license tags
+#
 # 2025-05-26: nils_2@libera.#weechat
 #     version 1.8:
 #     ADD: new argument '-all' for del (idea PeGaSuS)
@@ -129,16 +154,13 @@
 #     version 0.1: initial release
 #
 # -----------------------------------------------------------------------------
-# TODO
-#   - make Auto-Messages configurable
 
-use Data::Dumper;
 use warnings;
 use strict;
 
 my $SCRIPT      = 'query_blocker';
 my $AUTHOR      = 'rettub <rettub@gmx.net>';
-my $VERSION     = '1.8';
+my $VERSION     = '1.9';
 my $LICENSE     = 'GPL3';
 my $DESCRIPTION = 'Simple blocker for private message (i.e. spam)';
 my $COMMAND     = "query_blocker";             # new command name
@@ -149,15 +171,16 @@ my %help_desc = ( "block_queries"       => "to enable or disable $COMMAND (defau
                   "show_hint"           => "show hint how to allow queries for nick. (default: 'on')",
                   "show_nick_only"      => "only show nick and server. (default: 'off')",
                   "show_first_message_only"=> "Show only first message sent by blocked queries (default: 'on')",
-                  "whitelist"           => "path/file-name to store/read nicks not to be blocked (default: qb-whitelist.txt)",
-                  "auto_message"        => "messages to inform user that you don't like to get private messages without asking first. '%N' will be replaced with users nick (note: content is evaluated, see /help eval).",
-                  "auto_message_prefix" => "Prefix for auto message, may not be empty! (note: content is evaluated, see /help eval)",
+                  "whitelist"           => "path/file-name to store/read nicks not to be blocked (default: qb-whitelist.txt, relative names are in the WeeChat config directory)",
+                  "auto_message"        => "messages to inform user that you don't like to get private messages without asking first. '%N' or \${nick} will be replaced with users nick, \${server} with the server name (note: content is evaluated, see /help eval; example for a message per network: \${if:\${server}==libera?text for libera:text for others}).",
+                  "auto_message_prefix" => "Prefix for auto message, may not be empty! \${nick} and \${server} can be used as in auto_message (note: content is evaluated, see /help eval)",
+                  "auto_message_rate"   => "maximum number of auto messages sent per minute (all nicks together), protects you from being disconnected for flooding when many bots query you. Each nick gets the auto message only once. 0 = no limit (default: '3')",
                   "msgbuffer"           => "buffer used to display $SCRIPT messages (current = current buffer, private = private buffer, weechat = weechat core buffer, server = server buffer, buffer = $SCRIPT buffer, highmon = highmon buffer, newsbar = newsbar-bar)",
                   "logger"              => "logger status for $SCRIPT buffer (default: 'off')",
                   "hotlist_show"        => "$SCRIPT buffer appear in hotlists (status bar/buflist) (default: 'off')",
                   "open_on_startup"     => "open $SCRIPT buffer on startup. option msgbuffer has to be set to 'buffer' (default: 'off')",
                   "temporary_mode"      => "if 'on' you have to manually add a nick to whitelist. otherwise a conversation will be temporary only and after closing query buffer the nick will be discard (default: 'off')",
-                  "ignore_auto_message" => "path/file-name to store/read nicks to not send an auto message (default: qb-ignore_auto_message.txt)",
+                  "ignore_auto_message" => "path/file-name to read nicks (format: servername.nickname, one per line) that never get an auto message; their queries are still blocked (default: qb-ignore_auto_message.txt, relative names are in the WeeChat config directory)",
                   "msg_tag"             => "set a tag for query_blocker messages to filter or trigger messages (default: '')",
 );
 
@@ -170,8 +193,9 @@ Arguments:
                status: show blocking status.
           list [last]: show whitelist, use last to show the nick blocked last.
 add/del [nicks][-all]: add/delete nick(s) to/from whitelist. (if no nick is given, 'add' will use the last blocked one).
-                       ('nicks' is a list of nicks seperated by spaces) ('-all' will delete whitelist and save empty list to disk).
-               reload: reload whitelist (useful if you changed the file-location i.e. to use a common file).
+                       ('nicks' is a list of nicks separated by spaces, as server.nick or nick for the server of the current buffer)
+                       ('-all' will delete whitelist and save empty list to disk).
+               reload: reload whitelist and ignore_auto_message list (useful if you changed the file-location i.e. to use a common file).
       blocked [clear]: list blocked nicks. If arg 'clear' is given all blocked nicks will be removed.
 
 Script Options:
@@ -180,6 +204,7 @@ Script Options:
        block_queries: $help_desc{block_queries}
         auto_message: $help_desc{auto_message}
  auto_message_prefix: $help_desc{auto_message_prefix}
+   auto_message_rate: $help_desc{auto_message_rate}
                quiet: $help_desc{quiet}
    show_deny_message: $help_desc{show_deny_message}
            show_hint: $help_desc{show_hint}
@@ -196,6 +221,8 @@ By default all private messages (/query, /msg) from nicks not in the whitelist w
    if you start a query, the nick will be added as a temporary nick. the nick will be removed when you close query
  - to remove a nick from the whitelist, type '/$COMMAND del nick' (you can use nick-completion).
  - you can add a localvar for a specific server to disable $COMMAND for this server: /buffer set localvar_set_query_blocker 1
+ - messages from bouncer modules (nicks starting with '*', e.g. *status) are never blocked.
+ - CTCP requests (VERSION, PING, ...) are handled by WeeChat as usual, DCC offers from blocked nicks are dropped.
 
 NOTE: If you load $SCRIPT the first time, blocking of private messages is disabled, you have to enable blocking, type '/$COMMAND on'.
 EO_HELP
@@ -223,6 +250,7 @@ my %SETTINGS = (
     "whitelist"     => "qb-whitelist.txt",
     "auto_message"  => "I'm using a query blocking script, please wait while i whitelist you!",
     "auto_message_prefix" => "Auto-Message: ",
+    "auto_message_rate"   => "3",
     "msgbuffer"     => "server", # current, private, weechat, buffer, highmon
     "logger"        => "off",
     "hotlist_show"  => "off",
@@ -249,54 +277,95 @@ sub irc_nick_find_color
 my %Blocked = ();
 my %Allowed = ();
 my %ignore_auto_message = ();
+my @auto_message_times = ();    # send times of the auto messages (for auto_message_rate)
+
+# "server.nick" -> (server, nick). Nicks never contain a dot, server names may (irc.libera.chat),
+# so the entry is split at the LAST dot. Without a dot, server is undef.
+sub split_entry {
+    my ($entry) = @_;
+    return ($1, $2) if defined $entry && $entry =~ /^(.+)\.([^.]+)$/;
+    return (undef, $entry);
+}
+
+# Value of an on/off option, case-insensitive.
+sub opt_on { return lc(weechat::config_get_plugin($_[0])) eq 'on'; }
+
+# Absolute path of a file option: "~" is the home directory, relative names are in the WeeChat config directory.
+sub file_path {
+    my ($file) = @_;
+    return '' if !defined $file || $file eq '';
+    $file =~ s/^~(?=\/|$)/$ENV{HOME}/;
+    return $file if $file =~ m{^/};
+    my $dir = weechat::info_get("weechat_config_dir", "");
+    $dir = weechat::info_get("weechat_dir", "") if (!$dir);
+    return $dir . "/" . $file;
+}
+
+# Read a file with one "servername.nickname" per line into %$href (value 1).
+# Empty lines and Windows line endings are fine; wrong entries are reported and skipped.
+sub read_entries {
+    my ($file, $href) = @_;
+    return 0 unless -e $file;
+    my $fh;
+    if (!open($fh, "<", $file)) {
+        weechat::print("", weechat::prefix("error") . "$SCRIPT: cannot read $file: $!");
+        return 0;
+    }
+    my $bad = 0;
+    while (my $line = <$fh>) {
+        $line =~ s/[\r\n]+$//;
+        $line =~ s/^\s+|\s+$//g;
+        next if $line eq '';
+        my ($server, $nick) = split_entry($line);
+        if (!defined $server) {
+            weechat::print("", weechat::prefix("error") . "$SCRIPT: $file: wrong format for entry '$line' "
+                             . "(format: servername.nickname), entry skipped.");
+            $bad++;
+            next;
+        }
+        $href->{$line} = 1;
+    }
+    close $fh;
+    return $bad;
+}
 
 sub check_ignore_auto_message { return exists $ignore_auto_message{ $_[0] }; }
 
 sub ignore_auto_message_read {
-    my $whitelist = weechat::config_get_plugin( "ignore_auto_message" );
-    return unless -e $whitelist;
-    open (WL, "<", $whitelist) || DEBUG("$whitelist: $!");
-        while (<WL>) {
-                chomp;
-                my ( $server, $nick ) = split /\./,$_;           # servername.nickname
-                if (not defined $nick){
-                    close WL;
-                    weechat::print("",weechat::prefix("error")."$SCRIPT: $whitelist wrong format for entry: $_ (new format: servername.nickname).");
-                    return 1;
-                }
-                $ignore_auto_message{$_} = 1  if length $_;
-        }
-        close WL;
-        return 0;
+    %ignore_auto_message = ();
+    return read_entries(file_path(weechat::config_get_plugin("ignore_auto_message")), \%ignore_auto_message);
 }
 
 sub nick_allowed { return exists $Allowed{ $_[0] }; }
 
+# (Re)read the whitelist. Temporary entries (value 2) of open queries are kept.
 sub whitelist_read {
-    my $whitelist = weechat::config_get_plugin( "whitelist" );
-    return unless -e $whitelist;
-    open (WL, "<", $whitelist) || DEBUG("$whitelist: $!");
-	while (<WL>) {
-		chomp;
-                my ( $server, $nick ) = split /\./,$_;           # servername.nickname
-                if (not defined $nick){
-                    close WL;
-                    weechat::print("",weechat::prefix("error")."$SCRIPT: $whitelist wrong format for entry: $_ (new format: servername.nickname).");
-                    return 1;
-                }
-                $Allowed{$_} = 1  if length $_;
-	}
-	close WL;
-	return 0;
+    delete $Allowed{$_} foreach grep { $Allowed{$_} != 2 } keys %Allowed;
+    return read_entries(file_path(weechat::config_get_plugin("whitelist")), \%Allowed);
 }
 
 sub whitelist_save {
-    my $whitelist = weechat::config_get_plugin( "whitelist" );
-    open (WL, ">", $whitelist) || DEBUG("write whitelist: $!");
-    foreach ( sort { "\L$a" cmp "\L$b" } keys %Allowed ){
-        print WL "$_\n" if ($Allowed{$_} == 1);
+    my $whitelist = file_path(weechat::config_get_plugin("whitelist"));
+    my $fh;
+    if (!open($fh, ">", $whitelist)) {
+        weechat::print("", weechat::prefix("error") . "$SCRIPT: cannot write whitelist $whitelist: $!");
+        return;
     }
-    close WL;
+    foreach ( sort { "\L$a" cmp "\L$b" } keys %Allowed ){
+        print $fh "$_\n" if ($Allowed{$_} == 1);
+    }
+    close $fh;
+}
+
+# True if another auto message may be sent now (auto_message_rate per minute, 0 = no limit).
+sub auto_message_allowed {
+    my $max = weechat::config_get_plugin('auto_message_rate');
+    $max = 3 if $max !~ /^\d+$/;
+    my $now = time();
+    @auto_message_times = grep { $_ > $now - 60 } @auto_message_times;
+    return 0 if $max > 0 && @auto_message_times >= $max;
+    push @auto_message_times, $now;
+    return 1;
 }
 
 # newsbar api staff {{{
@@ -317,7 +386,7 @@ sub info2newsbar {
     weechat::command( '',
             "/newsbar  add --color $color $category\t"
           . "To allow the query, type: "
-          . "/$COMMAND add $nick" ) unless (weechat::config_get_plugin('show_hint') eq 'off');
+          . "/$COMMAND add $server.$nick" ) unless (lc(weechat::config_get_plugin('show_hint')) eq 'off');
 }
 
 sub newsbar {
@@ -350,8 +419,7 @@ sub print_info {
     }elsif ( $buffer eq "highmon" ){
         $buf_pointer = weechat::buffer_search("perl","highmon");
     }else{
-        $buf_pointer = weechat::buffer_search("",$buffer);
-        $server = weechat::buffer_get_string($buf_pointer, "localvar_server");
+        $buf_pointer = weechat::buffer_search("",$buffer);     # keep $server: it is the server of the query
     }
 
     # no buffer found, use weechat fallback buffer
@@ -362,14 +430,14 @@ sub print_info {
             $buf_pointer = fallback_buffer($server);
         }
     }
-    return $buf_pointer if (lc(weechat::config_get_plugin('quiet') eq "on"));
+    return $buf_pointer if opt_on('quiet');
 
-    if (lc(weechat::config_get_plugin('show_nick_only') eq 'off')) {
+    if (!opt_on('show_nick_only')) {
         $message = ": $message";
     }else{
         $message = "";
     }
-    unless ( exists $Blocked{$server.".".$nick} and lc(weechat::config_get_plugin('show_first_message_only') eq 'off') ) {
+    unless ( exists $Blocked{$server.".".$nick} and !opt_on('show_first_message_only') ) {
     my $print_line = "$prefix_network\t"
                                     .irc_nick_find_color($nick).$nick
                                     .weechat::color('reset')
@@ -398,7 +466,7 @@ sub print_info {
                                     .weechat::color('reset')
                                     ." "
                                     .irc_nick_find_color($nick).$nick
-                                    .weechat::color('reset')) unless (weechat::config_get_plugin('show_hint') eq 'off');
+                                    .weechat::color('reset')) unless (lc(weechat::config_get_plugin('show_hint')) eq 'off');
     }else{
        my $print_line = irc_nick_find_color($server).$server."."
                                     .irc_nick_find_color($nick).$nick."\t"
@@ -413,9 +481,11 @@ sub print_info {
     return $buf_pointer;
 }
 
+# Evaluate an option value (see /help eval). $vars are extra variables, e.g. { nick => ..., server => ... },
+# usable as ${nick} and ${server}.
 sub eval_expression{
-    my ($string) = @_;
-    return weechat::string_eval_expression($string, {}, {},{});
+    my ($string, $vars) = @_;
+    return weechat::string_eval_expression($string, {}, $vars // {}, {});
 }
 
 # get value from msgbuffer_fallback option
@@ -435,98 +505,100 @@ sub modifier_irc_in_privmsg {
     # by default, blocking is enabled for all server. except the one with a localvar
     return $arg if (weechat::buffer_get_string(weechat::buffer_search("irc", "server.".$server), 'localvar_query_blocker'));
 
-
     # check for query message
-    if ( $arg =~ m/:(.+?)!.+? PRIVMSG (.+?) :(.*)/i ) {
-        my $hashtable = weechat::info_get_hashtable("irc_message_parse" => + { "message" => $arg });
-        my $query_nick = $hashtable->{nick};
-        my $my_nick_msg = $2;
-        my $query_msg  = $3;
+    return $arg if ( $arg !~ m/:(.+?)!.+? PRIVMSG (.+?) :(.*)/i );
+    my $hashtable = weechat::info_get_hashtable("irc_message_parse" => + { "message" => $arg });
+    my $query_nick = $hashtable->{nick};
+    my $my_nick_msg = $2;
+    my $query_msg  = $3;
+    return $arg if (!defined $query_nick or $query_nick eq '');
 
-        return $arg if ($my_nick ne $my_nick_msg);
+    return $arg if (lc($my_nick) ne lc($my_nick_msg));
 
-        # always allow own queries
-        return $arg if ($query_nick eq $my_nick);
+    # always allow own queries
+    return $arg if (lc($query_nick) eq lc($my_nick));
 
-        # if nick is allowed to send queries, let WeeChat handle the query
-        return $arg if nick_allowed($server . "." . $query_nick);
+    # bouncer modules (ZNC *status, *controlpanel, ...) are never blocked
+    return $arg if ($query_nick =~ /^\*/);
 
-        # if nick is in ignore_auto_message list, ignore it.
-        return '' if check_ignore_auto_message($server . "." . $query_nick);
+    # if nick is allowed to send queries, let WeeChat handle the query
+    my $key = $server . "." . $query_nick;
+    return $arg if nick_allowed($key);
 
-        $Last_query_nick = $server . "." . $query_nick;
-        my $buf_pointer;
-        unless ( exists $Blocked{$server.".".$query_nick} and lc(weechat::config_get_plugin('show_first_message_only') eq 'on') )
-        {
-            unless (lc(weechat::config_get_plugin('quiet') eq 'on'))
-            {
-                # print messages to.... newsbar, current, private, server, weechat, buffer, highmon
-                if ( newsbar() eq "1" and lc(weechat::config_get_plugin('msgbuffer')) eq 'newsbar' ) {
-                    info2newsbar( 'lightred', '[QUERY-WARN]', $server, $query_nick, $query_msg );
-                } elsif ( lc(weechat::config_get_plugin('msgbuffer')) eq 'current' ) {
-                    $buf_pointer = print_info("current", $server, $my_nick, $query_nick, $query_msg);
-                } elsif ( lc(weechat::config_get_plugin('msgbuffer')) eq 'server' ) {
-                    $buf_pointer = print_info("server", $server, $my_nick, $query_nick, $query_msg);
-                } elsif ( lc(weechat::config_get_plugin('msgbuffer')) eq 'private' ) {
-                    $buf_pointer = print_info("private", $server, $my_nick, $query_nick, $query_msg);
-                } elsif ( lc(weechat::config_get_plugin('msgbuffer')) eq 'weechat' ) {
-                    $buf_pointer = print_info("weechat", $server, $my_nick, $query_nick, $query_msg);
-                } elsif ( lc(weechat::config_get_plugin('msgbuffer')) eq 'buffer' ) {
-                    $buf_pointer = print_info("buffer", $server, $my_nick, $query_nick, $query_msg);
-                } elsif ( lc(weechat::config_get_plugin('msgbuffer')) eq 'highmon' ) {
-                    $buf_pointer = print_info("highmon", $server, $my_nick, $query_nick, $query_msg);
-                } else {
-                    $buf_pointer = print_info(weechat::config_get_plugin('msgbuffer'), $server, $my_nick, $query_nick, $query_msg);
-                }
-            }
-            #elsif (lc(weechat::config_get_plugin('quiet') eq 'on')){
-            #    $buf_pointer = print_info(lc(weechat::config_get_plugin('msgbuffer')), $server, $my_nick, $query_nick, $query_msg);
-            #}
-
-            # auto responce msg to query_nick (deny_message)
-            my $msg = weechat::config_get_plugin('auto_message_prefix') . weechat::config_get_plugin('auto_message');
-            $msg =~ s/%N/$query_nick/g;     # keep this for historical reasons
-            $msg = eval_expression($msg);
-
-            if (lc(weechat::config_get_plugin('show_deny_message')) eq 'off' or lc(weechat::config_get_plugin('quiet') eq 'on'))
-            {
-                # According to the RFC 1459, automatic messages must not be sent as response to NOTICEs and currently it might be possible to get in loop of automatic away messages or something similar.
-#                weechat::command( '', "/mute -all /msg -server $server $query_nick $msg " );
-                weechat::command( '', "/mute -all /notice -server $server $query_nick $msg " );
-            }
-            else        # show deny message!
-            {
-#                weechat::command( '', "/mute -all /msg -server $server $query_nick $msg " );
-                weechat::command( '', "/mute -all /notice -server $server $query_nick $msg " );
-                if ( newsbar() eq "1" and lc(weechat::config_get_plugin('msgbuffer')) eq 'newsbar' ) {
-                    weechat::command( '',
-                    "/newsbar  add --color lightred [QUERY-WARN]\t"     # $color $category
-                    . irc_nick_find_color($query_nick)
-                    . $query_nick
-                    . weechat::color('reset') . '@'
-                    . irc_nick_find_color($server)
-                    . $server
-                    . weechat::color('reset')
-                    . ": "
-                    . weechat::color('bold')
-                    . "$msg");
-                }
-                else {
-                    weechat::print($buf_pointer,"$SCRIPT\t"."$query_nick"."@"."$server: $msg");
-                }
-            }
-            # counter for how many blocked messages
-            $Blocked{$server.".".$query_nick} = 0;
-        }
-            $Blocked{$server.".".$query_nick}++;
+    # CTCP requests other than ACTION do not open a query buffer: let WeeChat answer them as usual.
+    # DCC offers from blocked nicks are dropped, without an auto message.
+    if ( $query_msg =~ /^\x01(\S+)/ ) {
+        my $ctcp = uc($1);
+        $ctcp =~ s/\x01$//;
+        return '' if ($ctcp eq 'DCC');
+        return $arg if ($ctcp ne 'ACTION');
     }
-    else
+
+    my $first = !exists $Blocked{$key};    # first blocked message of this nick in this session
+    $Last_query_nick = $key;
+    my $buf_pointer;
+    my $msgbuffer = lc(weechat::config_get_plugin('msgbuffer'));
+
+    # show the blocked message: always the first one, all of them with show_first_message_only = off
+    if ( ($first or !opt_on('show_first_message_only')) and !opt_on('quiet') )
     {
-        return $arg;
+        # print messages to.... newsbar, current, private, server, weechat, buffer, highmon
+        if ( newsbar() eq "1" and $msgbuffer eq 'newsbar' ) {
+            info2newsbar( 'lightred', '[QUERY-WARN]', $server, $query_nick, $query_msg );
+        } elsif ( $msgbuffer =~ /^(?:current|server|private|weechat|buffer|highmon)$/ ) {
+            $buf_pointer = print_info($msgbuffer, $server, $my_nick, $query_nick, $query_msg);
+        } else {
+            $buf_pointer = print_info(weechat::config_get_plugin('msgbuffer'), $server, $my_nick, $query_nick, $query_msg);
+        }
     }
+
+    # auto responce msg to query_nick (deny_message): only once per nick, never to nicks
+    # in the ignore_auto_message list, and at most auto_message_rate per minute.
+    if ( $first and !check_ignore_auto_message($key) and auto_message_allowed() )
+    {
+        my $msg = weechat::config_get_plugin('auto_message_prefix') . weechat::config_get_plugin('auto_message');
+        $msg =~ s/%N/\${nick}/g;        # keep this for historical reasons
+        $msg = eval_expression($msg, { nick => $query_nick, server => $server });
+
+        # According to the RFC 1459, automatic messages must not be sent as response to NOTICEs and
+        # currently it might be possible to get in loop of automatic away messages or something similar.
+        weechat::command( '', "/mute -all /notice -server $server $query_nick $msg " );
+
+        if ( opt_on('show_deny_message') and !opt_on('quiet') )        # show deny message!
+        {
+            if ( newsbar() eq "1" and $msgbuffer eq 'newsbar' ) {
+                weechat::command( '',
+                "/newsbar  add --color lightred [QUERY-WARN]\t"     # $color $category
+                . irc_nick_find_color($query_nick)
+                . $query_nick
+                . weechat::color('reset') . '@'
+                . irc_nick_find_color($server)
+                . $server
+                . weechat::color('reset')
+                . ": "
+                . weechat::color('bold')
+                . "$msg");
+            }
+            else {
+                $buf_pointer = print_info_buffer($server) if (!defined $buf_pointer or $buf_pointer eq '');
+                weechat::print($buf_pointer,"$SCRIPT\t"."$query_nick"."@"."$server: $msg");
+            }
+        }
+    }
+
+    # counter for how many blocked messages
+    $Blocked{$key}++;
 
     # return empty string - don't create a new buffer
     return '';
+}
+
+# buffer for script messages when print_info was not called (fallback chain like print_info)
+sub print_info_buffer {
+    my ($server) = @_;
+    my $buf = fallback_buffer($server);
+    $buf = weechat::buffer_search_main() if (!defined $buf or $buf eq '');
+    return $buf;
 }
 
 # add nick to whitelist
@@ -537,10 +609,9 @@ sub _add {
 
     if ( defined $arg ) {
         foreach ( split( / +/, $arg ) ) {
-            my ($server,$nick);
-            ($server,$nick) = split(/\./,$_);
-            if (not defined $nick){
-                $nick = $server;
+            next if $_ eq '';
+            my ($server,$nick) = split_entry($_);
+            if (not defined $server){
                 $server = weechat::buffer_get_string(weechat::current_buffer(),"localvar_server");
                 if ($server eq ""){
                     weechat::print( '', "Server missing for: '".
@@ -562,7 +633,8 @@ sub _add {
         whitelist_save();
     } elsif ( defined $Last_query_nick and not exists $Allowed{$Last_query_nick} ) {
         $Allowed{$Last_query_nick} = $temporary_mode;
-        my ($server,$nick) = split(/\./,$Last_query_nick);
+        $temporary_txt = " (temporary)" if ($temporary_mode == 2);
+        my ($server,$nick) = split_entry($Last_query_nick);
         delete $Blocked{$Last_query_nick};
         weechat::print( '', "Allow" . $temporary_txt . " queries for: '".
                             weechat::color(weechat::config_color(weechat::config_get("weechat.color.chat_server"))).$server .
@@ -588,7 +660,7 @@ sub qb_hook {
 
     $Hooks{query}          = weechat::hook_command_run( '/query *', 'qb_query', "" );
     $Hooks{msg}            = weechat::hook_command_run( '/msg *',   'qb_msg',   "" );
-    $Hooks{modifier_in}    = weechat::hook_modifier( "irc_in_privmsg", "modifier_irc_in_privmsg", "" );
+    $Hooks{modifier_in}    = weechat::hook_modifier( "irc_in2_privmsg", "modifier_irc_in_privmsg", "" );
     $Hooks{completion_del} = weechat::hook_completion("perl_query_blocker_del", "query blocker completion_del", "query_blocker_completion_del_cb", "");
     $Hooks{completion_add} = weechat::hook_completion("perl_query_blocker_add", "query blocker completion_add", "query_blocker_completion_add_cb", "");
 
@@ -597,7 +669,7 @@ sub qb_hook {
     DEBUG("cant hook completion for add argument")      if $Hooks{completion_add}    eq '';
     DEBUG("cant hook command '/query'")                 if $Hooks{query}    eq '';
     DEBUG("cant hook command '/msg'")                   if $Hooks{msg}      eq '';
-    DEBUG("cant hook modifier 'irc_in_privmsg'")        if $Hooks{modifier_in} eq '';
+    DEBUG("cant hook modifier 'irc_in2_privmsg'")        if $Hooks{modifier_in} eq '';
 
     return 0;
 }
@@ -635,11 +707,15 @@ return weechat::WEECHAT_RC_OK;
 
 sub toggled_by_set {
     my ( $script, $option, $value ) = @_;
+    $value = lc($value // '');
 
     if ( $value ne 'on' ) { # all values different to 'on' will disable blocking
         if ( $value ne 'off' ) {
-            weechat::config_set_plugin( $option, "off" );
+            # $option is the full name (plugins.var.perl.query_blocker.block_queries),
+            # config_set_plugin() needs the short one
+            weechat::config_set_plugin( 'block_queries', "off" );
             DEBUG("wrong value for option '$option', falling back to 'off'");
+            return weechat::WEECHAT_RC_OK;      # setting 'off' calls this callback again
         }
         if ( qb_hooked() ) {    # enabled?
             qb_unhook();
@@ -665,20 +741,22 @@ sub query_blocker {
     if ( $args =~ /^o(n|ff)$/ ) {
         weechat::config_set_plugin( 'block_queries', $args );
     } elsif ( $args eq 'status' ) {
-        if ( weechat::config_get_plugin( 'block_queries') eq 'on' ) {
+        if ( opt_on('block_queries') ) {
             weechat::print( '', "$COMMAND: private messages will be blocked");
         } else {
             weechat::print( '', "$COMMAND: disabled");
         }
     } elsif ( $args eq 'reload' ) {
         whitelist_read();
+        ignore_auto_message_read();
+        weechat::print( '', "$COMMAND: reloaded whitelist '" . file_path(weechat::config_get_plugin("whitelist")) . "'");
     } else {
         my ( $cmd, $arg ) = ( $args =~ /(.*?)\s+(.*)/ );
         $cmd = $args unless $cmd;
         if ( $cmd eq 'list' ) {
             if ( defined $arg and $arg eq 'last' ) {
                 if (defined $Last_query_nick) {
-                    my ($server,$nick) = split(/\./,$Last_query_nick);
+                    my ($server,$nick) = split_entry($Last_query_nick);
                     weechat::print( '', "Last blocked nick: '".
                                         weechat::color(weechat::config_color(weechat::config_get("weechat.color.chat_server"))).$server .
                                         weechat::color('reset') . "." .
@@ -691,7 +769,7 @@ sub query_blocker {
                 my $n = keys %Allowed;
                 weechat::print( '', "Allowed nicks for queries ($n):" );
                 foreach ( sort { "\L$a" cmp "\L$b" } keys %Allowed ) {
-                    my ($server,$nick) = split(/\./,$_);
+                    my ($server,$nick) = split_entry($_);
                     my $temporary_txt = "";
                     $temporary_txt = "  (temporary)" if ( $Allowed{$server.".".$nick} == 2);
                     weechat::print( '', "   ".
@@ -707,7 +785,7 @@ sub query_blocker {
                 if ( defined $arg and $arg eq 'clear' ) {
                     weechat::print( '', "Removing blocked state from:");
                     foreach ( sort { "\L$a" cmp "\L$b" } keys %Blocked ) {
-                        my ($server,$nick) = split(/\./,$_);
+                        my ($server,$nick) = split_entry($_);
                         weechat::print( '', "   " .
                                             weechat::color(weechat::config_color(weechat::config_get("weechat.color.chat_server"))).$server .
                                             weechat::color('reset') . "." .
@@ -718,7 +796,7 @@ sub query_blocker {
                 } else {
                     weechat::print( '', "Queries of this nicks have been blocked:" );
                     foreach ( sort { "\L$a" cmp "\L$b" } keys %Blocked ) {
-                        my ($server,$nick) = split(/\./,$_);
+                        my ($server,$nick) = split_entry($_);
                         weechat::print( '', "   " .
                                             weechat::color(weechat::config_color(weechat::config_get("weechat.color.chat_server"))).$server .
                                             weechat::color('reset') . "." .
@@ -738,9 +816,15 @@ sub query_blocker {
             }
             else {
                 foreach ( split( / +/, $arg ) ) {
+                    next if $_ eq '';
+                    # like 'add': a nick without server uses the server of the current buffer
+                    if ( !defined((split_entry($_))[0]) ) {
+                        my $cur = weechat::buffer_get_string(weechat::current_buffer(),"localvar_server");
+                        $_ = $cur . "." . $_ if ($cur ne "");
+                    }
                     if (exists $Allowed{$_} ) {
                         delete $Allowed{$_};
-                        my ($server,$nick) = split(/\./,$_);
+                        my ($server,$nick) = split_entry($_);
                         weechat::print( '', "Nick removed from whitelist: '".
                                             weechat::color(weechat::config_color(weechat::config_get("weechat.color.chat_server"))).$server .
                                             weechat::color('reset') . "." .
@@ -757,50 +841,62 @@ sub query_blocker {
     return weechat::WEECHAT_RC_OK;
 }
 
-sub _get_nick {
-    my ($l) = shift;
-    $l =~ s/\/(query|msg) +//;
-
-    if ($l =~ /-server/ ) {
-        $l =~ s/-server \w+ //;
+# Parse "/query [-noswitch] [-server <name>] nick[,nick...] [text]" and
+# "/msg [-server <name>] target[,target...] text".
+# Returns (server, [targets], text); server is the one given with -server, else undef.
+sub _parse_command {
+    my ($command) = @_;
+    my @w = split(/ +/, $command);
+    shift @w;                                   # "/query" or "/msg"
+    my $server;
+    while (@w and $w[0] =~ /^-/) {
+        my $opt = shift @w;
+        $server = shift @w if (lc($opt) eq '-server');
     }
-    
-    $l =~ s/ .*$//;
+    my $targets = shift @w;
+    return ($server, [ defined $targets ? grep { $_ ne '' } split(/,/, $targets) : () ], join(' ', @w));
+}
 
-    return $l;
+# True if a /msg or /query target is a nick that may be put on the whitelist
+# (not a channel, a bouncer module like *status, or services).
+sub _whitelistable {
+    my ($n) = @_;
+    return 0 if (!defined $n or $n eq '' or $n eq '*');
+    return 0 if ($n =~ /^[#&+!*]/);
+    return 0 if (lc($n) eq "nickserv" or lc($n) eq "chanserv");
+    return 1;
 }
 
 # /query
 sub qb_query {
     my ($data, $buffer, $command) = @_;
-    my $server = weechat::buffer_get_string($buffer,"localvar_server");
-    return weechat::WEECHAT_RC_OK if ($server eq "");
+    my ($server, $targets) = _parse_command($command);
+    $server = weechat::buffer_get_string($buffer,"localvar_server") if (!defined $server or $server eq "");
+    return weechat::WEECHAT_RC_OK if (!defined $server or $server eq "");
 
-    my $n = _get_nick($command);
-    return weechat::WEECHAT_RC_OK if (lc($n) eq "nickserv" or lc($n) eq "chanserv");
-    my $temporary_mode = 1;
-    $temporary_mode = 2 if (weechat::config_get_plugin('temporary_mode') eq "on");
-    _add($server.".".$n,$temporary_mode) unless nick_allowed($server.".".$n);
-
+    my $temporary_mode = opt_on('temporary_mode') ? 2 : 1;
+    foreach my $n (grep { _whitelistable($_) } @$targets) {
+        _add($server.".".$n,$temporary_mode) unless nick_allowed($server.".".$n);
+    }
     return weechat::WEECHAT_RC_OK;
 }
 
 # add nick as allowed if responce isn't auto reply
 sub qb_msg {
     my ($data, $buffer, $command) = @_;
-    my $server = weechat::buffer_get_string($buffer,"localvar_server");
-    return weechat::WEECHAT_RC_OK if ($server eq "");
+    my ($server, $targets, $msg) = _parse_command($command);
+    $server = weechat::buffer_get_string($buffer,"localvar_server") if (!defined $server or $server eq "");
+    return weechat::WEECHAT_RC_OK if (!defined $server or $server eq "");
+    return weechat::WEECHAT_RC_OK if ($msg eq "");          # "/msg nick" without text sends nothing
 
-    my ($msg) = $command =~ /^\/msg -server .*?\s.*?\s(.*)/;
-    return weechat::WEECHAT_RC_OK if (not defined $msg);
-    my $n = _get_nick($_[2]);
-    return weechat::WEECHAT_RC_OK if (lc($n) eq "nickserv" or lc($n) eq "chanserv");
-    my $prefix = weechat::config_get_plugin('auto_message_prefix');
+    my $prefix = eval_expression(weechat::config_get_plugin('auto_message_prefix'),
+                                 { nick => $targets->[0] // '', server => $server });
+    return weechat::WEECHAT_RC_OK if ($prefix ne "" and $msg =~ /^\Q$prefix\E/);
 
-    my $temporary_mode = 1;
-    $temporary_mode = 2 if (weechat::config_get_plugin('temporary_mode') eq "on");
-    _add($server.".".$n,$temporary_mode) unless nick_allowed($server.".".$n) or $msg =~ /^$prefix/;
-
+    my $temporary_mode = opt_on('temporary_mode') ? 2 : 1;
+    foreach my $n (grep { _whitelistable($_) } @$targets) {
+        _add($server.".".$n,$temporary_mode) unless nick_allowed($server.".".$n);
+    }
     return weechat::WEECHAT_RC_OK;
 }
 
@@ -810,15 +906,15 @@ sub query_blocker_buffer_open
 
     if ($query_blocker_buffer ne "")
     {
-        if (weechat::config_get_plugin("hotlist_show") eq "off"){
+        if (!opt_on("hotlist_show")){
             weechat::buffer_set($query_blocker_buffer, "notify", "0");
-        }elsif (weechat::config_get_plugin("hotlist_show") eq "on"){
+        }else{
             weechat::buffer_set($query_blocker_buffer, "notify", "3");
 #            weechat::buffer_set($query_blocker_buffer, "hotlist", "WEECHAT_HOTLIST_HIGHLIGHT");
         }
         weechat::buffer_set($query_blocker_buffer, "title", $SCRIPT);
         # logger
-        weechat::buffer_set($query_blocker_buffer, "localvar_set_no_log", "1") if (weechat::config_get_plugin("logger") eq "off");
+        weechat::buffer_set($query_blocker_buffer, "localvar_set_no_log", "1") if (!opt_on("logger"));
     }
     return $query_blocker_buffer;
 }
@@ -834,12 +930,11 @@ sub query_blocker_buffer_input
 sub buffer_closing_cb
 {
     my ($data, $signal, $signal_data) = @_;
-    return weechat::WEECHAT_RC_OK if ( weechat::buffer_get_string($signal_data, "localvar_type" ne "private"));
-    my $name = weechat::buffer_get_string($signal_data, "localvar_name");
-    foreach ( sort { "\L$a" cmp "\L$b" } keys %Allowed )
+    return weechat::WEECHAT_RC_OK if ( weechat::buffer_get_string($signal_data, "localvar_type") ne "private" );
+    my $name = lc(weechat::buffer_get_string($signal_data, "localvar_name"));
+    foreach ( keys %Allowed )
     {
-        my ($server,$nick) = split(/\./,$_);
-        delete $Allowed{$_} if ( defined $Allowed{$_} and $Allowed{$server.".".$nick} == 2 and $name eq $server.".".$nick );
+        delete $Allowed{$_} if ( $Allowed{$_} == 2 and lc($_) eq $name );
     }
     return weechat::WEECHAT_RC_OK;
 }
@@ -849,10 +944,11 @@ sub buffer_closing_cb
 if ( weechat::register( $SCRIPT, $AUTHOR, $VERSION, $LICENSE, $DESCRIPTION, "", "" ) ) {
     weechat::hook_command( $COMMAND, $DESCRIPTION, $ARGS_HELP, $CMD_HELP, $COMPLETITION, $CALLBACK, "" );
     $weechat_version = weechat::info_get("version_number", "");
-    if ( ($weechat_version ne "") && (weechat::info_get("version_number", "") < 0x00040200) ) {
-        weechat::print("",weechat::prefix("error")."$SCRIPT: needs WeeChat >= 0.4.2. Please upgrade: http://www.weechat.org/");
+    if ( ($weechat_version ne "") && ($weechat_version < 0x02090000) ) {      # completion_list_add()
+        weechat::print("",weechat::prefix("error")."$SCRIPT: needs WeeChat >= 2.9. Please upgrade: https://weechat.org/");
         weechat::command("","/wait 1ms /perl unload $SCRIPT");
-  }
+        return;
+    }
 
     my $weechat_dir = weechat::info_get("weechat_config_dir", "");
     $weechat_dir = weechat::info_get("weechat_dir", "") if (!$weechat_dir);
@@ -864,31 +960,27 @@ if ( weechat::register( $SCRIPT, $AUTHOR, $VERSION, $LICENSE, $DESCRIPTION, "", 
           if weechat::config_get_plugin($option) eq "";
     }
 
-    if ( whitelist_read() ){
-        weechat::command("","/wait 1ms /perl unload $SCRIPT");
-        return;
-    }
+    # wrong entries are reported and skipped, the script keeps running
+    whitelist_read();
 
-    weechat::print( '', "$COMMAND: loaded whitelist '" . weechat::config_get_plugin( "whitelist" ) . "'");
+    weechat::print( '', "$COMMAND: loaded whitelist '" . file_path(weechat::config_get_plugin( "whitelist" )) . "'");
 
     ignore_auto_message_read();
 
     weechat::hook_signal("buffer_closing","buffer_closing_cb","");
     weechat::hook_config( "plugins.var.perl.$SCRIPT.block_queries", 'toggled_by_set', $SCRIPT );
-    if ( ($weechat_version ne "") && (weechat::info_get("version_number", "") >= 0x00030500) ) {    # v0.3.5
-        foreach my $option ( keys %help_desc ){
-            weechat::config_set_desc_plugin( $option,$help_desc{$option} );
-        }
+    foreach my $option ( keys %help_desc ){
+        weechat::config_set_desc_plugin( $option,$help_desc{$option} );
     }
 
-    if ( lc(weechat::config_get_plugin('block_queries') eq "on")) {
+    if ( opt_on('block_queries') ) {
         qb_hook();
         weechat::print( '', "$COMMAND: private messages will be blocked");
-        if ( lc(weechat::config_get_plugin('open_on_startup')) eq "on" and lc(weechat::config_get_plugin('msgbuffer')) eq "buffer" )
+        if ( opt_on('open_on_startup') and lc(weechat::config_get_plugin('msgbuffer')) eq "buffer" )
         {
             my $buf_pointer = weechat::buffer_search("perl",$SCRIPT);
             $buf_pointer = query_blocker_buffer_open() if ( $buf_pointer eq "" );
-}
+        }
     } else {
         weechat::print( '', "$COMMAND: disabled");
     }
