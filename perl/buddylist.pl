@@ -1,6 +1,8 @@
 #
-# Copyright (c) 2010-2023 by Nils Görs <weechatter@arcor.de>
-# Copyright (c) 2025 by Kamil Wiśniewski <tomteipl@gmail.com>
+# SPDX-FileCopyrightText: 2010-2026 Nils Görs <weechatter@arcor.de>
+# SPDX-FileCopyrightText: 2025 Kamil Wiśniewski <tomteipl@gmail.com>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
 #
 # display the status and visited buffers of your buddies in a buddylist bar
 #
@@ -15,7 +17,28 @@
 # GNU General Public License for more details.
 #
 # You should have received a copy of the GNU General Public License
-# along with this program.  If not, see <http://www.gnu.org/licenses/>.
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+#
+# History:
+# 3.0   : rewrite of the script (options and file of the buddylist are unchanged):
+#         new option "use.monitor": with MONITOR (IRCv3) the server tells at once
+#         when a buddy comes online or goes offline (/whois is only needed for the
+#         away status of online buddies), away/back of buddies in your channels
+#         is displayed at once (away-notify), slow servers (I2P, Tor): only one
+#         /whois at the same time per server, late answers are used and not
+#         displayed,
+#         buffer numbers are taken from the nicklists (always up to date, also
+#         without /whois), a buddy is not set offline any more when he parts one
+#         channel, a nick change does not rename the buddy in the list any more,
+#         buddies are found case-insensitive, buddies are not hidden any more
+#         when option "buddy.on.server" is off, IRCv3 message tags are handled,
+#         channel prefixes like ~ & % are removed, multiple 319 lines are read,
+#         an empty line in the file does not stop the reading any more, no more
+#         "uninitialized value" errors, no redraw for every printed line, mouse
+#         works also in a bar at top/bottom (issue #308), the timeout error is displayed only
+#         once per server, a server with the same color for online/offline is
+#         not skipped any more, new options "-server" for add/del, key bindings
+#         are removed on unload, requires WeeChat >= 2.9
 # 2.3   : fix (get nickname) function and remake it to use "irc_message_parse". Fixed "completion_list_add" for compatibility with WeeChat >= 2.9
 # 2.2   : fix: make /whois lower-case
 # 2.1   : add compatibility with WeeChat >= 3.2 (XDG directories)
@@ -43,1583 +66,1476 @@
 #       : added: function weechat_config_set_desc_plugin() (only for weechat >= v0.3.5)
 # v1.1  : fixed: offline users on bitlbee were shown as away. (reported and beta-testing by javuchi)
 # v1.0  : redirection implemented (needs weechat >= 0.3.4). Now, its a real buddylist
-#	: new options: "check.buddies", "callback.timeout", "use.redirection", "display.original.nick"
-#	: buffer-number will be displayed behind nickname (option: "color.number")
-#	: buddylist will be build instandly when switching bar-position.
-#	: thanks to shariebeth for beta-testing
+#       : new options: "check.buddies", "callback.timeout", "use.redirection", "display.original.nick"
+#       : buffer-number will be displayed behind nickname (option: "color.number")
+#       : buddylist will be build instandly when switching bar-position.
+#       : thanks to shariebeth for beta-testing
 # 0.9.4 : now using irc.server_default.away_check_max_nicks and irc.server_default.away_check
 # 0.9.3 : check for JOIN signal (requested by Rupp)
 # 0.9.2 : server wasn't hidden for "default" settings
-#	  server will be hidden if all buddies are offline for this server (option: hide.server.if.buddies.offline (requested by TenOfTen))
-#	  buddies will be hidden when offline (option: hide.buddy.if.offline (requested by TenOfTen))
-#	  new function added: "list"
-#	  the buddylist will be saved in a new format : servername.nickname (old format will be recognized, too)
-#	  and other internal changes
-# 0.9.1	: bar could not be hidden (detrate-)
-#	: error message for old datafile (bazerka)
+#         server will be hidden if all buddies are offline for this server (option: hide.server.if.buddies.offline (requested by TenOfTen))
+#         buddies will be hidden when offline (option: hide.buddy.if.offline (requested by TenOfTen))
+#         new function added: "list"
+#         the buddylist will be saved in a new format : servername.nickname (old format will be recognized, too)
+#         and other internal changes
+# 0.9.1 : bar could not be hidden (detrate-)
+#       : error message for old datafile (bazerka)
 # 0.9   : servername without nicks will not be displayed in buddylist
-#	  servername will be displayed in different color or will be hidden if not connected (option "color.server.offline")
-#	  buddylist bar will be hidden if you are not connected to a server (option "hide.bar")
+#         servername will be displayed in different color or will be hidden if not connected (option "color.server.offline")
+#         buddylist bar will be hidden if you are not connected to a server (option "hide.bar")
 # 0.8   : - major changes - (buddylist file changed!!!)
-#	  buddylist uses now server / nick structure
+#         buddylist uses now server / nick structure
 #         change entries in buddylist to : servername,nickname (e.g.: freenode,nils_2)
-#	  or add your buddies again with the add function.
+#         or add your buddies again with the add function.
 # 0.7   : nick change will be recognize
 # 0.6   : nick wasn't set to offline, if buddy leave channel
 # 0.5   : server information will be used now instead of nicklist
-#	  reduction of cpu load (reported by ArcAngel and tigrmesh)
-#	  bar will be removed if you unload the script. (requested by bazerka)
-#	  help page will be displayed when you call buddylist without arguments
+#         reduction of cpu load (reported by ArcAngel and tigrmesh)
+#         bar will be removed if you unload the script. (requested by bazerka)
+#         help page will be displayed when you call buddylist without arguments
 # 0.4   : added option "sort"
 # 0.3   : remove spaces for indenting when bar position is top/bottom
-#	  hook_config when settings changed.
+#         hook_config when settings changed.
 # 0.2   : work-around for crash when searching nick in buffer without nicklist (function nicklist_search_nick) removed
 # 0.1   : initial release
 #
 # Development is currently hosted at
 # https://github.com/weechatter/weechat-scripts
-#
-# TODO:
-# /monitor function:
-# :holmes.freenode.net 730 * :weechatter!~nils@mue-99-999-999-999.dsl.xxxxx.de
 
 use strict;
 
-my $prgname		= "buddylist";
-my $version		= "2.3";
-my $description		= "display status from your buddies a bar-item.";
+my $PRGNAME     = "buddylist";
+my $VERSION     = "3.0";
+my $DESCRIPTION = "display the status and visited buffers of your buddies in a bar";
 
-# -------------------------------[ config ]-------------------------------------
-my $default_buddylist	= "%h/buddylist.txt";
-my %buddylist_level = (0 => "online", 1 => "away", 2 => "offline");
-my %default_color_buddylist = ("online" => "yellow",
-			       "away"    => "cyan",
-			       "offline"    => "blue");
+# status of a buddy
+my $ONLINE  = 0;
+my $AWAY    = 1;
+my $OFFLINE = 2;
+my %STATUS_NAME = ($ONLINE => "online", $AWAY => "away", $OFFLINE => "offline");
 
-my %default_options = (	"position"		=>	"top",
-                        "hide_bar"		=>	"on",		# hide buddylist bar when all servers are offline
-                        "hide_server"		=>	"off",		# hide server if no buddy is online on this server
-                        "hide_buddy"		=>	"off",		# hide buddy when offline
-                        "buddy_on_server"	=>	"on",		# show connected buddy (on server and not channel)
-                        "buddy_on_server_color"	=>	"lightgreen",	# color for buddy who is connected to server
-                        "sort"			=>	"default",	# sort method
-                        "color_default"		=>	"default",
-                        "color_server_online"	=>	"white",
-                        "color_server_offline"	=>	"hide",
-                        "color_number"		=>	"lightred",
-                        "show_query"		=>	"on",
-                        "check_buddies"		=>	"20",		# delay (in seconds)
-                        "callback_timeout"	=>	"60",		# delay (in seconds)
-                        "use_redirection"	=>	"on",
-                        "display_original_nick"	=>	"off",
-                        "display_social_net"    =>      "on",
-                        "display_social_net_color"=>    "yellow",
-                        "text_online"           =>      "",
-                        "text_away"             =>      "",
-                        "text_offline"          =>      "",
-                        "text_color"            =>      "white",
-                        "hide_servername_in_buddylist"       =>      "off",
-
+# options: name => [default, description]
+my %OPTIONS = (
+    "buddylist"                      => ["%h/buddylist.txt", "path/file name of the buddylist (\"%h\" is replaced by the WeeChat config directory)"],
+    "color.default"                  => ["default", "fall back color"],
+    "color.online"                   => ["yellow", "color for online buddies"],
+    "color.away"                     => ["cyan", "color for away buddies"],
+    "color.offline"                  => ["blue", "color for offline buddies"],
+    "color.server"                   => ["white", "color for the server name"],
+    "color.server.offline"           => ["hide", "color for a disconnected server (\"hide\" = do not display the server and its buddies)"],
+    "color.number"                   => ["lightred", "color for the buffer numbers behind a buddy (empty = do not display buffer numbers)"],
+    "show.query"                     => ["on", "display the number of a query buffer (\"Q:\") in front of the buffer numbers"],
+    "hide.server.if.buddies.offline" => ["off", "hide a server when all its buddies are offline"],
+    "hide.buddy.if.offline"          => ["off", "hide buddies who are offline"],
+    "buddy.on.server"                => ["on", "use color of option \"buddy.on.server.color\" for an online buddy who is in none of your channels"],
+    "buddy.on.server.color"          => ["lightgreen", "color for an online buddy who is in none of your channels"],
+    "hide.bar"                       => ["on", "on = hide the bar when no server with buddies is connected, always = always hide the bar (for example to use item \"buddylist\" in another bar), off = never hide the bar"],
+    "use.monitor"                    => ["on", "use MONITOR (IRCv3, if the server supports it): the server tells at once when a buddy comes online or goes offline"],
+    "check.buddies"                  => ["20", "interval in seconds for a /whois of the next buddy (one buddy each time; buddies watched with MONITOR only when they are online, for the away status; 0 = no /whois)"],
+    "callback.timeout"               => ["60", "time in seconds to wait for the answer of a /whois"],
+    "timeout.message.interval"       => ["60", "minutes until the message about a /whois timeout is displayed again for the same server (0 = only once)"],
+    "use.redirection"                => ["on", "get status of buddies with /whois (on) or only from the nicklists and the away check of WeeChat (off, see option irc.server_default.away_check)"],
+    "display.original.nick"          => ["off", "if the /whois of a buddy says he is logged in as another buddy (account), set the status for that buddy"],
+    "sort"                           => ["default", "sort buddies: default = by nick, status = by status (online, away, offline), then by nick"],
+    "display.social.net"             => ["on", "bitlbee: sort buddies in sublists with the name of the network (msn, jabber, facebook, yahoo)"],
+    "display.social.net.color"       => ["yellow", "color for the name of the network (bitlbee)"],
+    "text.online"                    => ["", "optional text in front of the online buddies (option sort has to be \"status\")"],
+    "text.away"                      => ["", "optional text in front of the away buddies (option sort has to be \"status\")"],
+    "text.offline"                   => ["", "optional text in front of the offline buddies (option sort has to be \"status\")"],
+    "text.color"                     => ["white", "color for the texts of options text.online, text.away and text.offline"],
+    "hide.servername.in.buddylist"   => ["off", "hide the server names, only nicks are displayed"],
 );
-my %mouse_keys = ("\@item(buddylist):button1*"                                  => "hsignal:buddylist_mouse",
-                  "\@item(buffer_nicklist)>item(buddylist):button1-gesture-*"   => "hsignal:buddylist_mouse",
-                  "\@chat(*)>item(buddylist):button1-gesture-*"                 => "hsignal:buddylist_mouse",
-                  "\@item(buddylist):button1-gesture-*"                         => "hsignal:buddylist_mouse");
+my %opt = ();
 
-my %cursor_keys = ( "\@item(buddylist):q"            => "hsignal:buddylist_cursor",
-                    "\@item(buddylist):w"            => "hsignal:buddylist_cursor");
+my %MOUSE_KEYS = (
+    "\@item(buddylist):button1*"                                => "hsignal:buddylist_mouse",
+    "\@item(buffer_nicklist)>item(buddylist):button1-gesture-*" => "hsignal:buddylist_mouse",
+    "\@chat(*)>item(buddylist):button1-gesture-*"               => "hsignal:buddylist_mouse",
+    "\@item(buddylist):button1-gesture-*"                       => "hsignal:buddylist_mouse",
+);
+my %CURSOR_KEYS = (
+    "\@item(buddylist):q" => "hsignal:buddylist_cursor",
+    "\@item(buddylist):w" => "hsignal:buddylist_cursor",
+);
 
-my $debug_redir_out	= "off";
+# buddies: $buddies{server}{lower case nick} = {
+#     nick     => nick as written in the buddylist,
+#     irc_nick => nick as the server writes it (from /whois),
+#     status   => $ONLINE / $AWAY / $OFFLINE,
+#     channels => channels from the last /whois (for /buddylist list),
+#     service  => network on bitlbee (msn, jabber, ...),
+#     refresh  => 1 if a /whois should be done soon }
+our %buddies = ();
+our @focus = ();
+our %monitored = ();    # server => { lower case nick => 1 }: nicks we added with MONITOR
+                        # (2 = the server has sent the status for this nick)             # buddies in the bar item, for mouse and cursor
+my %hooks = ();             # timer and hsignal for the /whois
+my $whois_index = 0;        # next buddy for the /whois (round robin)
+my %timeout_shown = ();     # server => time when the timeout error was displayed
+our %pending = ();          # server => [lower case nick, time]: /whois without answer yet
+our %late = ();             # server => { lower case nick => [expiry time, lines] }:
+                            # /whois with timeout, the answer can still come
+my $redraw_pending = 0;
+my $debug = 0;
 
-# ------------------------------[ internal ]-----------------------------------
-my %Hooks		= ();					# space for my hooks
-my %buddies		= ();					# to store the buddylist with status for each nick
-my %nick_structure	= ();					# to store servername, nickname and status
-my $default_version     = 0;                                    # minimum version (0.3.4)
-my $bar_hidden          = "off";                                # status of bar
-my $servertest          = 0;                                    # 0 = no server connected
-my @buddylist_focus = ();
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
 
-#$VAR1 = {
-#       'freenode' =>   {
-#                               'nils_2'        =>      'status'        =>      'online',
-#                               'nil2_2'        =>      'buffer'        =>      '1,2,3',
-#                               'nil2_2'        =>      'counter'       =>      0 or 1,
-#                               'nil2_2'        =>      'buf_name'      =>      "#weechat #weechat-fr",
-#                               'nil2_2'        =>      'bitlbee_service'=>       "msn",
-#                               'nick_name'     =>      'status'        =>      'offline',
-#                               'nick_name'     =>      'buffer'        =>      '',
-#                               'nick_name'     =>      'counter'       =>      0 or 1,
-#                               'nick_name'     =>      'buf_name'      =>      "#weechat #weechat-fr",
-#                               'nick_name'     =>      'bitlbee_service'=>       "jabber",
-#                               'nick_name2'    =>      'status'        =>      'online',
-#                               'nick_name2'    =>      'buffer'        =>      '3,4',
-#                               'nick_name2'    =>      'counter'       =>      0 or 1,
-#                               'nick_name2'    =>      'buf_name'      =>      "#weechat #weechat-fr",
-#                               'nick_name2'    =>      'bitlbee_service'=>      "facebook",
-#                       },
-#       'fu-berlin' =>  {
-#                               'nils_2'        =>      'status'        =>      'away',
-#                               'nils_2'        =>      'buffer'        =>      '4,5',
-#                               'nil2_2'        =>      'counter'       =>      0 or 1,
-#                               'nil2_2'        =>      'buf_name'      =>      "#amiga #motorrad",
-#                               'nils_2'        =>      'bitlbee_service'=>      "",
-#                       }
-#       };
-
-# -------------------------------[ main ]-------------------------------------
-# first function called by a WeeChat-script.
-weechat::register($prgname, "Nils Görs <weechatter\@arcor.de>", $version,
-		"GPL3", $description, "shutdown", "");
-my $weechat_version = "";
-init();
-buddylist_read();
-
-weechat::bar_item_new($prgname, "build_buddylist", "");
-if ($weechat_version >= 0x02090000) {
-    weechat::bar_new($prgname, "1", "0", "root", "", "left", "horizontal",
-                     "vertical", "0", "0", "default", "default", "default", "default", "1",
-                     $prgname);
-} else {
-    weechat::bar_new($prgname, "1", "0", "root", "", "left", "horizontal",
-                     "vertical", "0", "0", "default", "default", "default", "1",
-                     $prgname);
-}
-
-weechat::hook_signal("buffer_*", "buddylist_signal_buffer", "");
-
-
-weechat::hook_signal("*,irc_in2_352", "from_hook_who","");			# RFC command with use,channel,status etc..
-
-weechat::hook_signal("*,irc_in_part", "remove_nick", "");
-weechat::hook_signal("*,irc_in_quit", "remove_nick", "");
-weechat::hook_signal("*,irc_in_join", "add_nick", "");
-
-weechat::hook_signal("buffer_closing", "buffer_closing", "");
-#weechat::hook_signal("buffer_moved", "buffer_moved", "");
-
-
-weechat::hook_signal("*,irc_in_nick", "nick_changed", "");
-weechat::hook_signal("irc_server_connected", "server_connected", "");
-weechat::hook_signal("irc_server_disconnected", "server_disconnected", "");
-weechat::hook_config("plugins.var.perl.$prgname.*", "toggled_by_set", "");	# buddylist options changed?
-weechat::hook_completion("perl_buddylist", "buddylist completion", "buddy_list_completion_cb", "");
-
-weechat::hook_signal("upgrade_ended", "buddylist_upgrade_ended", "");
-
-if ($weechat_version >= 0x00030600){
-  weechat::hook_focus($prgname, "hook_focus_buddylist", "");
-  weechat::hook_hsignal("buddylist_mouse","buddylist_hsignal_mouse", "");
-  weechat::hook_hsignal("buddylist_cursor","buddylist_hsignal_cursor", "");
-  weechat::key_bind("mouse", \%mouse_keys);
-  weechat::key_bind("cursor", \%cursor_keys);
-}
-
-
-hook_timer_and_redirect() if ($default_options{check_buddies} ne "0" and $default_options{use_redirection} eq "on");
-
-weechat::hook_command($prgname, $description,
-                "<add>[nick_1 [... nick_n]] | <del>[nick_1 [... nick_n]]",
-
-                "<add> [nick(s)] add nick(s) to the buddylist\n".
-                "<del> [nick(s)] delete nick(s) from the buddylist\n".
-                "<list> show buddylist\n".
-                "\n".
-                "Options:\n".
-                "'plugins.var.perl.buddylist.buddylist'            : path/file-name to store your buddies. \"%h\" will be replaced by WeeChat config directory\n".
-                "\n".
-                "'plugins.var.perl.buddylist.color.default         : fall back color. (default: standard weechat color)\n".
-                "'plugins.var.perl.buddylist.color.online'         : color for " . weechat::color($default_color_buddylist{online}) . "online " . weechat::color("reset") . "buddies.\n".
-                "'plugins.var.perl.buddylist.color.away'           : color for " . weechat::color($default_color_buddylist{away}) . "away " . weechat::color("reset") . "buddies.\n".
-                "'plugins.var.perl.buddylist.color.offline'        : color for " . weechat::color($default_color_buddylist{offline}) . "offline " . weechat::color("reset") . "buddies.\n".
-                "'plugins.var.perl.buddylist.color.server'         : color for " . weechat::color($default_options{color_server_online}) . "servername" . weechat::color("reset") . ".\n".
-                "'plugins.var.perl.buddylist.color.server.offline' : color for disconnected server (default: hide).\n".
-                "'plugins.var.perl.buddylist.color.number'         : color for channel number (default: " . weechat::color($default_options{color_number}) . "lightred" . weechat::color("reset") ."). If empty, channel list option is off.\n".
-                "\n".
-                "'plugins.var.perl.buddylist.show.query'           : displays a query buffer in front of the channel list.\n".
-                "\n".
-                "'plugins.var.perl.buddylist.hide.server.if.buddies.offline': hides server when all buddies are offline for this server (default: off).\n".
-                "'plugins.var.perl.buddylist.hide.buddy.if.offline': hide buddy if offline (default: off).\n".
-                "'plugins.var.perl.buddylist.buddy.on.server'      : show buddy who is connected to a server, but not visiting the same channel(s) (default: on).\n".
-                "'plugins.var.perl.buddylist.buddy.on.server.color': color for online buddy but not visiting the same channel(s) (default: " . weechat::color($default_options{buddy_on_server_color}) . "lightgreen" . weechat::color("reset") .").\n".
-                "'plugins.var.perl.buddylist.hide.bar'             : hides $prgname bar when all servers with added buddies are offline (default: on).\n".
-                "                                          always  : $prgname bar will be hidden (for example if you want to add item 'buddylist' to 'weechat.bar.status.items'\n".
-                "                                          off     : $prgname bar will not be hidden.\n".
-                "\n".
-                "'plugins.var.perl.buddylist.check.buddies'        : time in seconds to send a /whois request to server. Be careful not to flood server (default: 20).\n".
-                "'plugins.var.perl.buddylist.callback.timeout'     : time in seconds to wait for answer from server. (default: 60).\n".
-                "'plugins.var.perl.buddylist.display.original.nick': display original nickname even if buddy changed his /nick (you have to add new nick to buddylist) (default: off).\n".
-                "\n".
-                "'plugins.var.perl.buddylist.sort'                 : sort method for buddylist (default or status).\n".
-                "                                          default : $prgname will be sort by nickname\n".
-                "                                          status  : $prgname will be sort by status (online, away, offline)\n".
-                "\n".
-                "'plugins.var.perl.buddylist.display.social.net'   : using bitlbee, buddies will be sorted in sublists with social-network name (eg. msn/jabber/facebook)(default: on)\n".
-                "'plugins.var.perl.buddylist.display.social.net.color': color for social-network name (default: yellow)\n".
-                "\n".
-                "'plugins.var.perl.buddylist.text.color'           : color for optional online/away/offline-text in buddylist (default: white)\n".
-                "'plugins.var.perl.buddylist.text.online'          : optional online text in buddylist (sort method has to be 'status')\n".
-                "'plugins.var.perl.buddylist.text.away'            : optional away text in buddylist (sort method has to be 'status')\n".
-                "'plugins.var.perl.buddylist.text.offline'         : optional offline text in buddylist (sort method has to be 'status')\n".
-                "\n".
-                "'plugins.var.perl.buddylist.use.redirection'      : using redirection to get status of buddies (needs weechat >=0.3.4) (default: on).\n".
-                "\n\n".
-                "Mouse-support:\n".
-                "  click left mouse-button on buddy to open a query buffer.\n".
-                "  add a buddy by dragging a nick with left mouse-button from nicklist or chat-area and drop on buddylist.\n".
-                "  remove a buddy by dragging a buddy with left mouse-button from buddylist and drop it on any area.\n".
-                "Cursor-Mode:\n".
-                " q  open query with nick (/query)\n".
-                " w  query information about user (/whois)\n".
-                "\n\n".
-                "Troubleshooting:\n".
-                "If buddylist will not be refreshed in nicklist-mode, check the following WeeChat options:\n".
-                "'irc.server_default.away_check'          : interval between two checks, in minutes. (has to be >= 1 (default:0)).\n".
-                "'irc.server_default.away_check_max_nicks': channels with high number of nicks will not be checked (default: 25).\n".
-                "\n\n".
-                "name of buddy has to be written 'case sensitive' (it's recommended to use nick-completion or to drag'n'drop buddy with mouse).\n".
-                "\n\n".
-                "Examples:\n".
-                "  Add buddy (nils) to buddylist (server of current buffer will be used):\n".
-                "    /$prgname add nils\n".
-                "  Delete buddy (nils) from buddylist:\n".
-                "    /$prgname del nils (server of current buffer will be used)\n",
-                "add %(nick)|%*||".
-                "del %(perl_buddylist)|%*||".
-                "list %-", "settings_cb", "");
-server_check();
-return weechat::WEECHAT_RC_OK;
-
-
-sub buddylist_upgrade_ended
+# lower case of a nick, with the IRC (rfc1459) case mapping: []\~ = {}|^
+sub irc_lc
 {
-    server_check();
-    return weechat::WEECHAT_RC_OK;
+    my $nick = lc($_[0] // "");
+    $nick =~ tr/[]\\~/{}|^/;
+    return $nick;
 }
 
-# weechat connected to a server (irc_server_connected)
+sub buddy
+{
+    my ($server, $nick) = @_;
+    return undef if (not defined $server or not defined $nick or not exists $buddies{$server});
+    return $buddies{$server}{irc_lc($nick)};
+}
+
+sub valid_nick
+{
+    # the buddylist file uses "server.nick": no dot, comma or space in a nick;
+    # no ":" and no control characters (the nick is used in IRC commands)
+    return (defined $_[0] and length($_[0]) <= 64 and $_[0] =~ /^[^\s.,:\x00-\x1f\x7f]+$/);
+}
+
 sub server_connected
 {
-    server_check();
-    weechat::bar_item_update($prgname);
-    return weechat::WEECHAT_RC_OK;
-}
-
-# weechat disconnected from server (irc_server_disconnected)
-sub server_disconnected
-{
-    my $server = $_[2];
-    set_nick_status_for_one_server("2",$server);                                                # all nicks off for server
-    server_check();
-    weechat::bar_item_update($prgname);
-    return weechat::WEECHAT_RC_OK;
-}
-
-
-sub set_nick_status_for_one_server
-{
-    my ($status, $server) = @_;
-
-    foreach my $nickname (%{$nick_structure{$server}} )
+    my ($server) = @_;
+    my $connected = 0;
+    my $infolist = weechat::infolist_get("irc_server", "", $server);
+    if ($infolist ne "")
     {
-        if (exists $nick_structure{$server}{$nickname})                                         # set buddy to offline
+        while (weechat::infolist_next($infolist))
         {
-            $nick_structure{$server}{$nickname}{status} = $status;
-            if ($status eq "2")
+            if (weechat::infolist_string($infolist, "name") eq $server)
             {
-                $nick_structure{$server}{$nickname}{buffer} = "";
-                $nick_structure{$server}{$nickname}{buf_name} = "";
-            }elsif($status eq "0")                                                              # set buddy online
-            {
-                $nick_structure{$server}{$nickname}{buffer} = "()";
+                $connected = weechat::infolist_integer($infolist, "is_connected");
+                last;
             }
         }
+        weechat::infolist_free($infolist);
     }
+    return $connected ? 1 : 0;
 }
 
-sub buffer_closing
+sub parse_message
 {
-    my ($signal, $callback, $callback_data) = @_;
-    weechat::bar_item_update($prgname);
-    return weechat::WEECHAT_RC_OK;
+    my ($server, $message) = @_;
+    my $parsed = weechat::info_get_hashtable("irc_message_parse",
+                                             { "message" => $message, "server" => $server });
+    return $parsed // {};
 }
-#    my $infolist_buf_closing = weechat::infolist_get("buffer",$callback_data,"");		# get pointer from closing buffer
-#       weechat::infolist_next($infolist_buf_closing);
-#       my $num_closing_buf = weechat::infolist_integer($infolist_buf_closing,"number");	# get number of closing buffer
-#       my $server_name = weechat::infolist_string($infolist_buf_closing,"name");
-#       my $buffer_name_short = weechat::infolist_string($infolist_buf_closing,"short_name");
-#       weechat::infolist_free($infolist_buf_closing);
-#       $server_name =~ s/\.$buffer_name_short//;
 
-#	my $buffer_number = "";
-#	my $str = "";
-#	my $infolist_buffer = weechat::infolist_get("buffer","","*");
-#	while ( weechat::infolist_next($infolist_buffer) ){
-#	  if ( index (weechat::infolist_string($infolist_buffer,"name"), $server_name) ne "-1" and weechat::infolist_pointer($infolist_buffer,"pointer") ne $callback_data ){
-#	      $buffer_number = weechat::infolist_string($infolist_buffer,"short_name");		# get short_name of buffer
-#	      $str .= $buffer_number . " ";
-#	  }
-#	}
-#	weechat::infolist_free($infolist_buffer);
-#	$str =~ s/^\s+//g;									# delete last space
-
-#    foreach my $nickname ( sort keys %{$nick_structure{$server_name}} ) {			# sortiert die Nicks alphabetisch
-#        my $status = $nick_structure{$server_name}{$nickname}{status};
-#        next if ( not defined $status or $status eq "2" );
-#        my $buf_name = $nick_structure{$server_name}{$nickname}{buf_name};
-#        next if ( not defined $buf_name );
-
-#        if ( index($buf_name,$buffer_name_short) ne "-1" or $buf_name ne "" or $buf_name ne "()" ){
-#            $buf_name =~ s/$buffer_name_short//;
-#            $buf_name =~ s/\s+$//g;								# delete last space
-#            if ($buf_name eq ""){								# no more buffer
-#                $nick_structure{$server_name}{$nickname}{buf_name} = "";
-#                $nick_structure{$server_name}{$nickname}{buffer} = "";
-#            }else{
-#                $nick_structure{$server_name}{$nickname}{buf_name} = "";
-#                $nick_structure{$server_name}{$nickname}{buffer} = "";
-#                check_for_channels($server_name, $nickname, $buf_name);
-#            }
-#        }
-#    }
-#weechat::bar_item_update($prgname);
-#return weechat::WEECHAT_RC_OK;
-
-
-sub buffer_moved
+sub server_of_signal
 {
-    my ($signal, $callback, $callback_data) = @_;
-    weechat::print("","signal: " . $signal);
-    weechat::print("","callback: " . $callback);
-    weechat::print("","callback_data: " . $callback_data);
+    my ($signal) = @_;
+    my ($server) = split(/,/, $signal, 2);
+    return $server;
+}
+
+sub print_error
+{
+    weechat::print("", weechat::prefix("error") . "$PRGNAME: $_[0]");
+}
+
+sub redraw
+{
+    # several changes in a row (netsplit, join of a channel): only one redraw
+    return if ($redraw_pending);
+    $redraw_pending = 1;
+    weechat::hook_timer(50, 0, 1, "redraw_timer_cb", "");
+}
+
+sub redraw_timer_cb
+{
+    $redraw_pending = 0;
+    weechat::bar_item_update($PRGNAME);
     return weechat::WEECHAT_RC_OK;
 }
 
-# build buddylist in bar
-my $str = "";
-my $number;
-my $bitlbee_service_separator = "";
-my $bitlbee_service_separator_copy = "";
-sub build_buddylist{
-        $str = "";
-        $number = 0;
-        @buddylist_focus = ();
-
-# crashes weechat...
-#        if ( $default_options{hide_bar} eq "on" or $default_options{hide_bar} eq "always" ){    # hide buddylist bar?
-#          my $servertest = server_check();                                                      # check for server
-#          return $str if ( $servertest == 0 );                                                  # no server with buddies online!
-#        }
-
-        my $visual = " ";                                                       # placeholder after servername
-        my $cr = "\n";
-        $visual  = $cr if (($default_options{position} eq "left") || ($default_options{position} eq "right"));
-
-# get bar position (left/right/top/bottom) and sort (default/status)
-	my $option = weechat::config_get("weechat.bar.$prgname.position");
-	if ($option ne ""){
-		$default_options{position} = weechat::config_string($option);
-	}
-
-	if ($default_options{sort} eq "status"){						# use sort option "status"
-		foreach my $s ( sort keys %nick_structure ) {
-                  $bitlbee_service_separator = "";
-                  $bitlbee_service_separator_copy = "";
-			if (keys (%{$nick_structure{$s}}) eq "0"){				# check out if nicks exists for server in nick_structure
-				next;								# no nick for server. jump to next server
-			}
-
-                  # sort list by status (online => away => offline) for internal use.
-                  my ($n) = ( sort { $nick_structure{$s}{$a}->{status} <=> $nick_structure{$s}{$b}->{status}} keys %{$nick_structure{$s}} );
-                  $nick_structure{$s}{$n}{bitlbee_service} = "" if ( not defined $nick_structure{$s}{$n}{bitlbee_service} );
-                  if ($nick_structure{$s}{$n}{status} eq "2" and $default_options{hide_server} eq "on"){	# status from first buddy in list!
-		      next;									# first sorted buddy is offline (2)
-		  }
-
-			my $color_server = get_server_status($s);				# get server color
-			if ($color_server eq "1"){
-			  next;									# hide server if result = 1
-			}
-                        if ($default_options{hide_servername_in_buddylist} ne "on"){
-                            $str .= weechat::color($color_server) . $s . ":" . $visual;		# add servername ($s ;) to buddylist
-                        }
-                        add_buddy_focus("","","");                                              # create focus for servername
-
-# sorted by status first, then bitlbee_service and nick case insensitiv at least
-#                              foreach my $n (sort { $nick_structure{$s}{$a}->{status} cmp $nick_structure{$s}{$b}->{status}} (sort {uc($a) cmp uc($b)} (sort keys(%{$nick_structure{$s}})))){
-
-                              my $status_output = "";
-                              my $status_output_copy = "";
-                              foreach my $n (sort { $nick_structure{$s}{$a}->{status} cmp $nick_structure{$s}{$b}->{status}} (sort { $nick_structure{$s}{$a}->{bitlbee_service} cmp $nick_structure{$s}{$b}->{bitlbee_service}} (sort {uc($a) cmp uc($b)} (sort keys(%{$nick_structure{$s}})) ) ) ){
-                                # write status to nicklist (optional!!)
-                                $status_output = $nick_structure{$s}{$n}{status};
-                                if ( $nick_structure{$s}{$n}{status} == 0 and $status_output ne $status_output_copy and $default_options{text_online} ne ""){
-                                  $str .= weechat::color($default_options{text_color}) . $default_options{text_online} . weechat::color("reset") .$visual;
-                                  add_buddy_focus("","","");
-                                }elsif ( $nick_structure{$s}{$n}{status} == 1 and $status_output ne $status_output_copy and $default_options{text_away} ne ""){
-                                  $str .= weechat::color($default_options{text_color}) . $default_options{text_away} . weechat::color("reset") .$visual;
-                                  add_buddy_focus("","","");
-                                }elsif ( $nick_structure{$s}{$n}{status} == 2 and $status_output ne $status_output_copy and $default_options{text_offline} ne "" and $default_options{hide_buddy} eq "off"){
-                                  $str .= weechat::color($default_options{text_color}) . $default_options{text_offline} . weechat::color("reset") .$visual;
-                                  add_buddy_focus("","","");
-                                }
-                                  $status_output_copy = $status_output;
-
-                                # write each bitlbee_service only once
-                                $nick_structure{$s}{$n}{bitlbee_service} = "" if ( not defined $nick_structure{$s}{$n}{bitlbee_service} );
-                                $bitlbee_service_separator = $nick_structure{$s}{$n}{bitlbee_service};
-                                if ( $bitlbee_service_separator ne "" and $bitlbee_service_separator_copy ne $bitlbee_service_separator ){
-                                  $str .= weechat::color($default_options{display_social_net_color}) . "(" . $bitlbee_service_separator . ") " . $visual;
-                                  add_buddy_focus("","","");
-                                }
-                                createoutput($s,$n);
-                                $bitlbee_service_separator_copy = $bitlbee_service_separator;
-                              }
-                }
-
-	} elsif ($default_options{sort} ne "status") {						# use sort option "default"
-		foreach my $s ( sort keys %nick_structure ) {					# sort server alphabetically
-                  $bitlbee_service_separator = "";
-                  $bitlbee_service_separator_copy = "";
-			if (keys (%{$nick_structure{$s}}) eq "0"){				# check out if nicks exists for server
-				next;								# no nick for server. jump to next server
-			}
-		# sort list by status (from online, away, offline)
-		my ($n) = ( sort { $nick_structure{$s}{$a}->{status} <=> $nick_structure{$s}{$b}->{status}} keys %{$nick_structure{$s}} );
-		if ($nick_structure{$s}{$n}{status} eq "2" and $default_options{hide_server} eq "on"){	# status from first buddy in list!
-		  next;										# first sorted buddy is offline (2)
-		}
-			my $visual = " ";							# placeholder after servername
-				my $cr = "\n";
-			$visual  = $cr if (($default_options{position} eq "left") || ($default_options{position} eq "right"));
-
-			my $color_server = get_server_status($s);                               # get server color
-			if ($color_server eq "1"){
-			  next;                                                                 # hide server if result = 1
-			}
-                        if ($default_options{hide_servername_in_buddylist} ne "on"){
-                            $str .= weechat::color($color_server) . $s . ":" . $visual;         # add servername ($s ;) to buddylist
-                        }
-
-                        add_buddy_focus("","","");                                              # create focus for servername
-
-#                                foreach my $n (sort {uc($a) cmp uc($b)} (sort keys(%{$nick_structure{$s}} ))){ # sort by name case insensitiv
-                                # first sort by bitlbee_service and then name case insensitiv
-                                foreach my $n (sort { $nick_structure{$s}{$b}->{bitlbee_service} cmp $nick_structure{$s}{$a}->{bitlbee_service}} (sort {uc($a) cmp uc($b)} (sort keys(%{$nick_structure{$s}})) ) ){
-                                  # write each bitlbee_service only once
-                                  $nick_structure{$s}{$n}{bitlbee_service} = "" if ( not defined $nick_structure{$s}{$n}{bitlbee_service} );
-                                  $bitlbee_service_separator = $nick_structure{$s}{$n}{bitlbee_service};
-                                  if ( $bitlbee_service_separator ne "" and $bitlbee_service_separator_copy ne $bitlbee_service_separator ){
-                                    $str .= weechat::color($default_options{display_social_net_color}) . "(" . $bitlbee_service_separator . ") " . $visual;
-                                    add_buddy_focus("","","");
-                                  }
-                                  createoutput($s,$n);
-                                  $bitlbee_service_separator_copy = $bitlbee_service_separator;
-                                }
-                }
-        }
-        if ($str eq ""){
-	    my $network_away_check = weechat::config_integer(weechat::config_get("irc.server_default.away_check"));
-	    if ($network_away_check == 0 and $default_options{use_redirection} ne "on"){
-		$str = "value from option \"irc.server_default.away_check\" is 0.".$visual."It has to be >= 1 or you have to use option".$visual."\"plugins.var.perl.buddylist.use.redirection = on\".";
-	    }else{
-                return $str = "Not connected to a server..." if ( $servertest == 0 );
-		return $str = "Searching for buddies,".$visual."please wait..." if ($network_away_check == 0);
-		$str = "Please wait, building buddylist".$visual."(this could take $network_away_check minutes)...".$visual."probably there are no buddies in your".$visual."buddylist for connected server,".$visual."or you are not connected to a server".$visual."or your buddies are all offline";
-	    }
-	}
-	return $str;
-}
-
-# get status from server and color the servername (or hide it)
-sub get_server_status{
-my $server = $_[0];
-	my $infolist_server = weechat::infolist_get("irc_server","",$server);			# get pointer for server %s
-	weechat::infolist_next($infolist_server);
-	my $is_connected = weechat::infolist_integer($infolist_server,"is_connected");		# get status of connection for server (1 = connected | 0 = disconnected)
-	weechat::infolist_free($infolist_server);						# don't forget to free infolist ;-)
-		if ($is_connected == 0){							# 0 = not connected
-				if ($default_options{color_server_offline} eq "hide"){		# hide offline server?
-					return 1;						# yes!
-				}
-		$default_options{color_server_offline} = $default_options{color_default} if ($default_options{color_server_offline} eq "");
-		return $default_options{color_server_offline};					# color for server offline
-		}
-$default_options{color_server_online} = $default_options{color_default} if ($default_options{color_server_online} eq "");# fall back color if color_server = ""
-return $default_options{color_server_online};							# color for server online
-}
-
-# for mouse support, create a focus list
-sub add_buddy_focus{
-my ($server,$nick, $status) = ($_[0],$_[1],$_[2]);
-          my $buddy_struct;
-          my %buddy_struct;
-          my $key;
-
-          $key = sprintf("%08d", $number);
-
-          if ($nick ne "" and $server ne ""){                                                   # a legal buddy with server
-            $buddy_struct->{"status"} = $status;
-            $buddy_struct->{"nick"} = $nick;
-            $buddy_struct->{"server"} = $server;
-            $buddy_struct{$key} = $buddy_struct;
-            push(@buddylist_focus, $buddy_struct{$key});
-          }else{                                                                                # create a dummy
-           undef $buddy_struct;
-           $buddy_struct{$key} = $buddy_struct;
-           push(@buddylist_focus, $buddy_struct{$key});
-          }
-          $number++;
-}
-
-sub createoutput{
-my ($server,$nick) = ($_[0],$_[1]);
-my $status = $nick_structure{$server}{$nick}{status};                                           # get buddy status
-$status = 2 if (not defined $status);                                                           # buddy is offline
-my $bitlbee_service = $nick_structure{$server}{$nick}{bitlbee_service};                         # get bitlbee_service name or "" if none
-
-my $buffer_number = $nick_structure{$server}{$nick}{buffer};                                    # get buffers, buddy is currently in
-$buffer_number = "" if (not defined $buffer_number);                                            # does variable is defined?
-
-        if ($status eq "2" and $default_options{hide_buddy} eq "on"){                           # buddy is offline
-                                                                                                # do not create focus, if buddy is not displayed in item!
-#          add_buddy_focus($server,$nick,$status);                                               # create focus
-          $str .= "";
-        }else{                                                                                  # get color for away/online
-
-          add_buddy_focus($server,$nick,$status);                                               # create focus
-
-          my $cr = "\n";
-          my $color = $default_options{color_default};
-          $color = "default" if ($color eq "" or not defined $color);
-          $color = $default_color_buddylist{$buddylist_level{$status}};
-
-          ### visual settings for left/right or top/bottom
-          my $visual = " ";                                                                     # placeholder
-          my $move_r = "";                                                                      # move it to right
-            if (($default_options{position} eq "left") || ($default_options{position} eq "right")){
-              $visual  = $cr;
-              $move_r  = "  ";
-              $move_r  = "" if ($default_options{hide_servername_in_buddylist} eq "on")
-            }
-
-          return $str .= weechat::color($color) . $move_r . "$nick" . $visual if ($buffer_number eq "" or $default_options{color_number} eq "");
-
-          # print nick with channel number ( "()" = online without channel, "" = offline )
-          return $str .= weechat::color($color) . $move_r . "$nick" .
-                          weechat::color("reset") . "(" .
-                          weechat::color($default_options{color_number}).
-                          $buffer_number .
-                          weechat::color("reset") . ")" . $visual if ($buffer_number ne "()");
-
-          if ($default_options{buddy_on_server} eq "on" and $buffer_number eq "()" or $buffer_number eq ""){# option "buddy_on_server" = on ?
-            return $str .= weechat::color($default_options{buddy_on_server_color}) . $move_r . "$nick" . weechat::color("reset") . $visual if ($status eq 0);# buddy online?
-            return $str .= weechat::color($color) . $move_r . "$nick" . weechat::color("reset") . $visual if ($status eq 1); # buddy away?
-          }
-        }
-}
-
-# buddy changed his nick (irc_in_nick)
-sub nick_changed{
-	my ($blank, $servername, $args) = @_;
-
-	return weechat::WEECHAT_RC_OK if ( $default_options{use_redirection} eq "on" );		# do not rename nick in redirection_mode!!!
-
-
-	my ($server) = split(/,/, $servername);							# get name from server
-		$args =~ /\:(.*)\!(.*)\:(.*)/;
-	my $old_nickname = $1;
-	my $new_nickname = $3;
-
-	if (defined $nick_structure{$server}{$old_nickname} and exists $nick_structure{$server}{$old_nickname}){
-		my $status = $nick_structure{$server}{$old_nickname}{status};		# get old buddy status
-			$nick_structure{$server}{$new_nickname}{status} = $status;	# add /nick buddy with old status
-			delete $nick_structure{$server}{$old_nickname};                 # delete old buddyname
-
-			weechat::bar_item_update($prgname);
-	}
-}
-
-sub add_nick{
-    my ( $data, $servername, $args ) = @_;
-    my ($server) = split(/,/, $servername);                                 # get name from server
-        my ($nickname) = ($args =~ /\:(.*)\!/);
-
-    if (defined $nick_structure{$server}{$nickname} and exists $nick_structure{$server}{$nickname}){                        # nick in buddylist?
-        $nick_structure{$server}{$nickname}{status} = 0;                    # create structure
-        $nick_structure{$server}{$nickname}{bitlbee_service} = "";
-        weechat::bar_item_update($prgname);
-    }
-}
-
-# buddy leaves channel (irc_in_part / irc_in_quit)
-sub remove_nick{
-#($nick,$name,$ip,$action,$channel) = ($args =~ /\:(.*)\!n=(.*)@(.*?)\s(.*)\s(.*)/); # maybe for future use
-    my ( $data, $servername, $args ) = @_;
-    my ($server) = split(/,/, $servername);                                 # get name from server
-            my ($nickname) = ($args =~ /\:(.*)\!/);
-
-
-    if (defined $nick_structure{$server}{$nickname} and exists $nick_structure{$server}{$nickname}){                        # nick in buddylist?
-        $nick_structure{$server}{$nickname}{status} = 2;                # yes and he left channel
-        $nick_structure{$server}{$nickname}{buf_name} = "";
-        $nick_structure{$server}{$nickname}{buffer} = "";
-        $nick_structure{$server}{$nickname}{counter} = "";
-        $nick_structure{$server}{$nickname}{bitlbee_service} = "";
-        weechat::bar_item_update($prgname);
-    }
-}
-
-# get information from who command (irc_in2_352)
-#:anthony.freenode.net 352 nils_2 #channelname debian-tor gateway/tor-sasl/nils2/x-72512466 anthony.freenode.net nils_2 H :0 nils
-#1                     2   3      4            5                                            6                    7      8 9  10
-#
-sub from_hook_who{
-    my ( $data, $servername, $args ) = @_;
-
-    my @words = split(" ",$args);                               # [7] = nick
-    ($servername) = split(/,/, $servername);                    # get name from server
-    my $nickname = $words[7];
-
-    return if (not defined $nickname);
-
-    if (exists $nick_structure{$servername}{$nickname}){        # nick in buddylist?
-        my $status = 0;                                         # 0 = offline
-        $status = 1 if (substr($words[8],0,1) eq "G");          # buddy is away (1)
-        add_to_nicktable($servername, $nickname, $status);
-        weechat::bar_item_update($prgname);
-    }
-}
-
-# add buddy to my structure
-sub add_to_nicktable{
-	my ($servername, $nickname, $status) = @_;
-	$nick_structure{$servername}{$nickname}{status} = $status;		# create structure
-}
-
-# user commands
-sub settings_cb{
-    my ($data, $ptr_buffer, $getargs) = ($_[0], $_[1], $_[2]);
-
-    if ($getargs eq "")
+sub set_status
+{
+    my ($buddy, $status) = @_;
+    return 0 if (not defined $buddy or $buddy->{status} == $status);
+    $buddy->{status} = $status;
+    if ($status == $OFFLINE)
     {
-        weechat::command("", "/help $prgname");                                 # no arguments given. print help
+        $buddy->{channels} = "";
+    }
+    return 1;
+}
+
+# ---------------------------------------------------------------------------
+# options
+# ---------------------------------------------------------------------------
+
+sub init_options
+{
+    foreach my $name (sort keys %OPTIONS)
+    {
+        my ($default, $desc) = @{$OPTIONS{$name}};
+        if (!weechat::config_is_set_plugin($name))
+        {
+            weechat::config_set_plugin($name, $default);
+        }
+        weechat::config_set_desc_plugin($name, "$desc (default: \"$default\")");
+        $opt{$name} = weechat::config_get_plugin($name);
+    }
+    $debug = (weechat::config_get_plugin("debug.redir.out") eq "on") ? 1 : 0;
+}
+
+sub config_cb
+{
+    my ($data, $option, $value) = @_;
+    my $name = substr($option, length("plugins.var.perl.$PRGNAME."));
+    if ($name eq "debug.redir.out")
+    {
+        $debug = ($value eq "on") ? 1 : 0;
         return weechat::WEECHAT_RC_OK;
     }
-
-    my $localvar_name = weechat::buffer_get_string($ptr_buffer, "localvar_name");
-    my $localvar_servername = weechat::buffer_get_string($ptr_buffer, "localvar_server");
-    my $localvar_channelname = weechat::buffer_get_string($ptr_buffer, "localvar_channel");
-    my $localvar_type = weechat::buffer_get_string($ptr_buffer, "localvar_type");
-#    my $localvar_plugin = weechat::buffer_get_string($ptr_buffer, "localvar_plugin");
-
-    my ( $cmd, $args ) = ( $getargs =~ /(.*?)\s+(.*)/ );                        # get parameters and cut cmd from nicks
-    $cmd = $getargs unless $cmd;
-
-    if ($cmd eq "list")                                                        # print buddylist (with status) in core buffer
+    return weechat::WEECHAT_RC_OK if (not exists $OPTIONS{$name});
+    $opt{$name} = $value;
+    if ($name eq "buddylist")
     {
-        weechat::print("",weechat::color("white")."Buddylist:\n" . weechat::color("green"). "Servername" . weechat::color("reset") . "." . weechat::color("lightgreen") . "Nickname" . weechat::color("lightred") . " (status)" . weechat::color("reset") . " ==> Channelname:");
-        foreach my $s ( sort keys %nick_structure )                             # sort server (a-z)
+        buddylist_read();
+    }
+    elsif ($name =~ /^(check\.buddies|use\.redirection|callback\.timeout)$/)
+    {
+        setup_whois();
+    }
+    elsif ($name eq "use.monitor")
+    {
+        if ($value eq "on")
         {
-            foreach my $n ( sort keys %{$nick_structure{$s}} )                  # sort nicks (a-z)
-            {
-                my $show_buffer = "";
-                my $show_bitlbee_service = "";
-                $show_buffer = "  ==> " . $nick_structure{$s}{$n}{buf_name} if (defined $nick_structure{$s}{$n}{buf_name} and $nick_structure{$s}{$n}{buf_name} ne "");
-                $show_bitlbee_service = " (" . $nick_structure{$s}{$n}{bitlbee_service} .")" if (defined $nick_structure{$s}{$n}{bitlbee_service} and $nick_structure{$s}{$n}{bitlbee_service} ne "");
-                weechat::print( ""," "
-                . weechat::color("green")
-                . $s . weechat::color("reset")
-                . "."
-                . weechat::color("lightgreen")
-                . $n
-                . weechat::color("reset")
-                . $show_bitlbee_service
-                # status
-                . weechat::color("lightred")
-                . " (" . weechat::color($default_color_buddylist{$buddylist_level{$nick_structure{$s}{$n}{status}}})
-                . $buddylist_level{$nick_structure{$s}{$n}{status}}
-                . weechat::color("lightred") . ")"
-                . weechat::color("reset")
-                . $show_buffer);
-            }
-        }
-        return weechat::WEECHAT_RC_OK;
-    }
-
-    if ( $localvar_type ne "channel" and $localvar_type ne "private" and $localvar_type ne "server" )
-    {
-        weechat::print("",weechat::prefix("error")."$prgname: You can add/del buddies only in channel/server/private buffers.");
-        return weechat::WEECHAT_RC_OK;
-    }
-    if (defined $args)
-    {
-        foreach ( split( / +/, $args ) )                                              # more than one nick?
-        {
-            if ($cmd eq "add")
-            {
-                $nick_structure{$localvar_servername}{$_}{status} = 2;
-                $nick_structure{$localvar_servername}{$_}{bitlbee_service} = "";
-                buddylist_save();
-            }
-            if ($cmd eq "del" and exists $nick_structure{$localvar_servername}{$_})
-            {
-                delete $nick_structure{$localvar_servername}{$_};
-# delete servername from structure, if last nick from server was deleted
-                delete $nick_structure{$localvar_servername} if (keys (%{$nick_structure{$localvar_servername}}) == 0);
-                buddylist_save();
-            }
-        }
-    }
-    else
-    {
-        weechat::command("", "/help $prgname");                                         # no arguments given. Print help
-    }
-    weechat::bar_item_update($prgname);
-    return weechat::WEECHAT_RC_OK;
-}
-
-# check server status for option hide_bar (to hide or show bar)
-# TODO infolist fails using /upgrade
-sub server_check{
-  $servertest = 0;
-# check if at least one server is online
-
-	foreach my $s ( sort keys %nick_structure ) {						# sort server alphabetically
-                my $infolist_server = weechat::infolist_get("irc_server","",$s);                # get pointer for server %s
-		weechat::infolist_next($infolist_server);
-		my $is_connected = weechat::infolist_integer($infolist_server,"is_connected");	# get status of connection for server (1 = connected | 0 = disconnected)
-                weechat::infolist_free($infolist_server);                                       # don't forget to free infolist ;-)
-			if ($is_connected == 1){
-			  $servertest = 1;                                                      # one server is at least online!
-			  last;
-			}
-	}
-	if ( $servertest == 0 and $default_options{hide_bar} ne "off" ){                         # no server with buddies
-          weechat::command("", "/bar hide " . $prgname);
-          $bar_hidden = "on";
-        }elsif ( $default_options{hide_bar} eq "off" ){
-          weechat::command("", "/bar show " . $prgname);
-          $bar_hidden = "off";
-        }elsif ( $servertest == 1 and $default_options{hide_bar} eq "always" ){
-          weechat::command("", "/bar hide " . $prgname);
-          $bar_hidden = "on";
-        }elsif ($servertest == 1 and $default_options{hide_bar} eq "on" ){
-          weechat::command("", "/bar show " . $prgname);
-          $bar_hidden = "off";
-        }
-return $servertest;
-}
-
-# /query -server <internal servername> <nick>
-sub buddy_completer{
-return weechat::WEECHAT_RC_OK;
-}
-
-### read the buddylist
-sub buddylist_read
-{
-    my $buddylist = weechat_dir();
-    if ($buddylist eq "")
-    {
-        weechat::print("","Please set a valid filename : /set plugins.var.perl.".$prgname.".buddylist");
-        return;
-    }
-    return unless -e $buddylist;
-    open (WL, "<", $buddylist) || DEBUG("$buddylist: $!");
-    while (<WL>)
-    {
-        chomp;                                                              # kill LF
-        # search for last "." or "," in buddylist.txt
-        # server.nick or irc.temporary.server.nick
-        my $cut_here = rindex($_,".");
-        $cut_here = rindex($_,",") if ($cut_here == -1);
-        if ($cut_here == -1)
-        {
-            close WL;
-            weechat::print("",weechat::prefix("error")."$prgname: $buddylist is not valid or uses old format (new format: servername.nickname).");
-            return;
-        }
-        my $servername = substr( $_, 0, $cut_here);
-        my $nickname = substr( $_,$cut_here + 1);
-        if (not defined $nickname)
-        {
-            close WL;
-            weechat::print("",weechat::prefix("error")."$prgname: $buddylist is not valid or uses old format (new format: servername.nickname).");
-            return;
-        }
-        $nick_structure{$servername}{$nickname}{status} = 2  if length $_;	# status offline
-        $nick_structure{$servername}{$nickname}{bitlbee_service} = "";
-    }
-    close WL;
-}
-sub buddylist_save {
-	my $buddylist = weechat_dir();
-        if ($buddylist eq "")
-        {
-            weechat::print("","Please set a valid filename : /set plugins.var.perl.buddylist.buddylist");
-            return;
-        }
-	open (WL, ">", $buddylist) || DEBUG("write buddylist: $!");
-	foreach my $s ( sort keys %nick_structure ) {				# sortiert die Server alphabetisch
-		foreach my $n ( sort keys %{$nick_structure{$s}} ) {		# sortiert die Nicks alphabetisch
-			print WL "$s.$n\n";					# save as servername.nickname
-		}
-	}
-	close WL;
-}
-
-# changes in settings hooked by hook_config()?
-sub toggled_by_set{
-	my ( $pointer, $option, $value ) = @_;
-
-	if ($option eq "plugins.var.perl.$prgname.hide.server.if.buddies.offline"){
-		$default_options{hide_server} = $value;
-	}elsif ($option eq "plugins.var.perl.$prgname.hide.buddy.if.offline"){
-		$default_options{hide_buddy} = $value;
-	}elsif ($option eq "plugins.var.perl.$prgname.sort"){
-		$default_options{sort} = $value;
-	}elsif ($option eq "plugins.var.perl.$prgname.hide.bar"){
-		$default_options{hide_bar} = $value;
-	}elsif ($option eq "plugins.var.perl.$prgname.color.default"){
-		$default_options{color_default} = $value;
-	}elsif ($option eq "plugins.var.perl.$prgname.color.server"){
-		$default_options{color_server_online} = $value;
-	}elsif ($option eq "plugins.var.perl.$prgname.color.server.offline"){
-		$default_options{color_server_offline} = $value;
-	}elsif ($option eq "plugins.var.perl.$prgname.color.away"){
-		$default_color_buddylist{"away"} = $value;
-	}elsif ($option eq "plugins.var.perl.$prgname.color.offline"){
-		$default_color_buddylist{"offline"} = $value;
-	}elsif ($option eq "plugins.var.perl.$prgname.color.online"){
-		$default_color_buddylist{"online"} = $value;
-	}elsif ($option eq "plugins.var.perl.$prgname.color.number"){
-		$default_options{"color_number"} = $value;
-	}elsif ($option eq "plugins.var.perl.$prgname.show.query"){
-		$default_options{"show_query"} = $value;
-	}elsif ($option eq "plugins.var.perl.$prgname.buddy.on.server"){
-		$default_options{"buddy_on_server"} = $value;
-	}elsif ($option eq "plugins.var.perl.$prgname.buddy.on.server.color"){
-		$default_options{"buddy_on_server_color"} = $value;
-	}elsif ($option eq "plugins.var.perl.$prgname.check.buddies"){
-		$default_options{"check_buddies"} = $value;
-	}elsif ($option eq "plugins.var.perl.$prgname.callback.timeout"){
-		$default_options{"callback_timeout"} = $value;
-	}elsif ($option eq "plugins.var.perl.$prgname.use.redirection"){
-		$default_options{"use_redirection"} = $value;
-	}elsif ($option eq "plugins.var.perl.$prgname.display.original.nick"){
-		$default_options{"display_original_nick"} = $value;
-	}elsif ($option eq "plugins.var.perl.$prgname.display.social.net"){
-                $default_options{"display_social_net"} = $value;
-        }elsif ($option eq "plugins.var.perl.$prgname.display.social.net.color"){
-                $default_options{"display_social_net_color"} = $value;
-        }elsif ($option eq "plugins.var.perl.$prgname.debug.redir.out"){
-		$debug_redir_out = $value;
-	}elsif ($option eq "plugins.var.perl.$prgname.text.online"){
-                $default_options{text_online} = $value;
-        }elsif ($option eq "plugins.var.perl.$prgname.text.away"){
-                $default_options{text_away} = $value;
-        }elsif ($option eq "plugins.var.perl.$prgname.text.offline"){
-                $default_options{text_offline} = $value;
-        }elsif ($option eq "plugins.var.perl.$prgname.text.color"){
-                $default_options{text_color} = $value;
-        }elsif ($option eq "plugins.var.perl.$prgname.hide.servername.in.buddylist"){
-                $default_options{hide_servername_in_buddylist} = $value;
-        }
-
-  server_check();
-
-weechat::bar_item_update($prgname);
-
-# check Hooks()
-	if ($default_options{check_buddies} ne "0" and $default_options{use_redirection} eq "on"){
-		if (defined $Hooks{timer} and defined $Hooks{redirect}){
-			unhook_timer();
-			hook_timer_and_redirect();
-			return weechat::WEECHAT_RC_OK;
-		}
-	}
-
-	if ($default_options{check_buddies} eq "0" or $default_options{use_redirection} ne "on"){
-		if (defined $Hooks{timer} and defined $Hooks{redirect}){
-			unhook_timer();
-		}
-	}else{
-		if (not defined $Hooks{timer} or not defined $Hooks{redirect}){
-			weechat::config_set_plugin("check.buddies", "0") unless hook_timer_and_redirect();	# fall back to '0', if hook fails
-		}
-	}
-
-weechat::bar_item_update($prgname);
-return weechat::WEECHAT_RC_OK;
-}
-
-sub buddylist_signal_buffer
-{
-    weechat::bar_item_update($prgname);
-    return weechat::WEECHAT_RC_OK;
-}
-
-sub weechat_dir
-{
-    my $options = { "directory" => "config" };
-    return weechat::string_eval_path_home(weechat::config_get_plugin("buddylist"), {}, {}, $options);
-}
-
-# init the settings
-sub init{
-    $weechat_version = weechat::info_get("version_number", "");
-    $default_version = 0;
-    if (($weechat_version ne "") && ($weechat_version >= 0x00030400))   # v0.3.4
-    {
-        $default_version = 1;
-    }
-
-    # a filename is defined in option?
-    weechat::config_set_plugin("buddylist", $default_buddylist ) if ( weechat::config_get_plugin("buddylist") eq "" );
-
-    if (!weechat::config_is_set_plugin("color.default"))
-    {
-        weechat::config_set_plugin("color.default", $default_options{color_default});
-    }else
-    {
-        $default_options{color_default} = weechat::config_get_plugin("color.default");
-    }
-    if (!weechat::config_is_set_plugin("color.server"))
-    {
-        weechat::config_set_plugin("color.server", $default_options{color_server_online});
-    }else
-    {
-        $default_options{color_server_online} = weechat::config_get_plugin("color.server");
-    }
-    if (!weechat::config_is_set_plugin("color.server.offline"))
-    {
-        weechat::config_set_plugin("color.server.offline", $default_options{color_server_offline});
-    }else
-    {
-        $default_options{color_server_offline} = weechat::config_get_plugin("color.server.offline");
-    }
-    if (!weechat::config_is_set_plugin("buddy.on.server.color"))
-    {
-        weechat::config_set_plugin("buddy.on.server.color", $default_options{buddy_on_server_color});
-    }else
-    {
-        $default_options{buddy_on_server_color} = weechat::config_get_plugin("buddy.on.server.color");
-    }
-    if (!weechat::config_is_set_plugin("color.number"))
-    {
-        weechat::config_set_plugin("color.number", $default_options{color_number});
-    }else
-    {
-        $default_options{color_number} = weechat::config_get_plugin("color.number");
-    }
-    if (!weechat::config_is_set_plugin("show.query"))
-    {
-        weechat::config_set_plugin("show.query", $default_options{show_query});
-    }else
-    {
-        $default_options{show_query} = weechat::config_get_plugin("show.query");
-    }
-    if (!weechat::config_is_set_plugin("hide.bar"))
-    {
-        weechat::config_set_plugin("hide.bar", $default_options{hide_bar});
-    }else
-    {
-        $default_options{hide_bar} = weechat::config_get_plugin("hide.bar");
-    }
-    if (!weechat::config_is_set_plugin("sort"))
-    {
-        weechat::config_set_plugin("sort", $default_options{sort});
-    }else
-    {
-        $default_options{sort} = weechat::config_get_plugin("sort");
-    }
-    if (!weechat::config_is_set_plugin("hide.server.if.buddies.offline"))
-    {
-        weechat::config_set_plugin("hide.server.if.buddies.offline", $default_options{hide_server});
-    }else
-    {
-        $default_options{hide_server} = weechat::config_get_plugin("hide.server.if.buddies.offline");
-    }
-    if (!weechat::config_is_set_plugin("hide.buddy.if.offline"))
-    {
-        weechat::config_set_plugin("hide.buddy.if.offline", $default_options{hide_buddy});
-    }else
-    {
-        $default_options{hide_buddy} = weechat::config_get_plugin("hide.buddy.if.offline");
-    }
-    if (!weechat::config_is_set_plugin("buddy.on.server")){
-        weechat::config_set_plugin("buddy.on.server", $default_options{buddy_on_server});
-    }else{
-        $default_options{buddy_on_server} = weechat::config_get_plugin("buddy.on.server");
-    }
-    if (!weechat::config_is_set_plugin("check.buddies")){
-        weechat::config_set_plugin("check.buddies", $default_options{check_buddies});
-    }else{
-        $default_options{check_buddies} = weechat::config_get_plugin("check.buddies");
-    }
-    if (!weechat::config_is_set_plugin("callback.timeout")){
-        weechat::config_set_plugin("callback.timeout", $default_options{callback_timeout});
-    }else{
-        $default_options{callback_timeout} = weechat::config_get_plugin("callback.timeout");
-    }
-    if (!weechat::config_is_set_plugin("use.redirection")){
-        weechat::config_set_plugin("use.redirection", $default_options{use_redirection});
-    }else{
-        $default_options{use_redirection} = weechat::config_get_plugin("use.redirection");
-    }
-    if (!weechat::config_is_set_plugin("display.original.nick")){
-        weechat::config_set_plugin("display.original.nick", $default_options{display_original_nick});
-    }else{
-        $default_options{display_original_nick} = weechat::config_get_plugin("display.original.nick");
-    }
-    if (!weechat::config_is_set_plugin("display.social.net")){
-        weechat::config_set_plugin("display.social.net", $default_options{display_social_net});
-    }else{
-        $default_options{display_social_net} = weechat::config_get_plugin("display.social.net");
-    }
-    if (!weechat::config_is_set_plugin("display.social.net.color")){
-        weechat::config_set_plugin("display.social.net.color", $default_options{display_social_net_color});
-    }else{
-        $default_options{display_social_net_color} = weechat::config_get_plugin("display.social.net.color");
-    }
-    if (!weechat::config_is_set_plugin("text.online")){
-        weechat::config_set_plugin("text.online", $default_options{text_online});
-    }else{
-        $default_options{text_online} = weechat::config_get_plugin("text.online");
-    }
-    if (!weechat::config_is_set_plugin("text.away")){
-        weechat::config_set_plugin("text.away", $default_options{text_away});
-    }else{
-        $default_options{text_away} = weechat::config_get_plugin("text.away");
-    }
-    if (!weechat::config_is_set_plugin("text.offline")){
-        weechat::config_set_plugin("text.offline", $default_options{text_offline});
-    }else{
-        $default_options{text_offline} = weechat::config_get_plugin("text.offline");
-    }
-    if (!weechat::config_is_set_plugin("text.color")){
-        weechat::config_set_plugin("text.color", $default_options{text_color});
-    }else{
-        $default_options{text_color} = weechat::config_get_plugin("text.color");
-    }
-    if (!weechat::config_is_set_plugin("hide.servername.in.buddylist")){
-        weechat::config_set_plugin("hide.servername.in.buddylist", $default_options{hide_servername_in_buddylist});
-    }else{
-        $default_options{hide_servername_in_buddylist} = weechat::config_get_plugin("hide.servername.in.buddylist");
-    }
-
-    if ( ($weechat_version ne "") && (weechat::info_get("version_number", "") >= 0x00030500) )  # v0.3.5
-    {
-        weechat::config_set_desc_plugin("buddylist","path/file-name to store your buddies. \"%h\" will be replaced by WeeChat config directory");
-        weechat::config_set_desc_plugin("color.default","fall back color. (default: standard weechat color)");
-        weechat::config_set_desc_plugin("color.online","color for online buddies");
-        weechat::config_set_desc_plugin("color.away","color for away buddies");
-        weechat::config_set_desc_plugin("color.offline","color for offline buddies");
-        weechat::config_set_desc_plugin("color.server","color for servername");
-        weechat::config_set_desc_plugin("color.server.offline","color for disconnected server (default: hide)");
-        weechat::config_set_desc_plugin("color.number","color for channel number (default: lightred). If empty, channel list option is off");
-
-        weechat::config_set_desc_plugin("show.query","displays a query buffer in front of the channel list");
-
-        weechat::config_set_desc_plugin("hide.server.if.buddies.offline","hides server when all buddies are offline for this server (default: off)");
-        weechat::config_set_desc_plugin("hide.buddy.if.offline","hide buddy if offline (default: off)");
-
-        weechat::config_set_desc_plugin("buddy.on.server","show buddy who is connected to a server, but not visiting the same channel(s) (default: on)");
-        weechat::config_set_desc_plugin("buddy.on.server.color","color for online buddy but not visiting the same channel(s) (default: lightgreen)");
-
-        weechat::config_set_desc_plugin("hide.bar","hides buddylist bar when all servers with added buddies are offline (on = default, always = buddylist bar will be hidden (for example if you want to add item 'buddylist' to 'weechat.bar.status.items', off = buddylist bar will not be hidden))");
-        weechat::config_set_desc_plugin("check.buddies","time in seconds to send a /whois request to server. Be careful not to flood server (default: 20)");
-        weechat::config_set_desc_plugin("callback.timeout","time in seconds to wait for answer from server. (default: 60)");
-        weechat::config_set_desc_plugin("display.original.nick","display original nickname even if buddy changed his /nick (you have to add new nick to buddylist (default: off)");
-
-        weechat::config_set_desc_plugin("sort","sort method for buddylist (default = buddylist will be sort by nickname, status = buddylist will be sort by status (online, away, offline))");
-
-        weechat::config_set_desc_plugin("display.social.net","using bitlbee, buddies will be sorted in sublists with social-network name (eg. msn/jabber/facebook)(default: on)");
-        weechat::config_set_desc_plugin("display.social.net.color","color for social-network name (default: yellow)");
-
-        weechat::config_set_desc_plugin("text.color","color for optional online/away/offline-text in buddylist (default: white)");
-        weechat::config_set_desc_plugin("text.online","optional online text in buddylist (sort method has to be 'status')");
-        weechat::config_set_desc_plugin("text.away","optional away text in buddylist (sort method has to be 'status')");
-        weechat::config_set_desc_plugin("text.offline","optional offline text in buddylist (sort method has to be 'status')");
-
-        weechat::config_set_desc_plugin("use.redirection","using redirection to get status of buddies (needs weechat >=0.3.4) (default: on)");
-        weechat::config_set_desc_plugin("hide.servername.in.buddylist","hide the servername in buddylist. If \"on\" only nicks will be displayed in buddylist (default: off)");
-    }
-
-# only for debugging
-    $debug_redir_out = weechat::config_get_plugin("debug.redir.out") if (weechat::config_is_set_plugin("debug.redir.out"));
-# get color settings.
-    foreach my $level (values %buddylist_level)
-    {
-        if (weechat::config_get_plugin("color.".$level) eq "")
-        {
-            weechat::config_set_plugin("color.".$level,
-                                       $default_color_buddylist{$level});
+            monitor_sync($_) foreach (keys %buddies);
         }
         else
         {
-            $default_color_buddylist{$level} = weechat::config_get_plugin("color.".$level);
+            monitor_remove($_, keys %{$monitored{$_}}) foreach (keys %monitored);
         }
     }
+    update_bar_visibility();
+    redraw();
+    return weechat::WEECHAT_RC_OK;
 }
 
-# hide bar when buddylist was closed
-sub shutdown{
-	weechat::command("", "/bar hide " . $prgname);
-return weechat::WEECHAT_RC_OK;
-}
+# ---------------------------------------------------------------------------
+# buddylist file: one line per buddy, "server.nick" (old format: "server,nick")
+# ---------------------------------------------------------------------------
 
-sub DEBUG {weechat::print('', "***\t" . $_[0]);}
-
-sub hook_timer_and_redirect{
-
-      if ($default_version eq 1){		# if weechat is <= 0.3.4 no hooks() will be installed. Means no redirection!
-	$Hooks{redirect} = weechat::hook_hsignal("irc_redirection_buddylist_whois", "redirect_whois", "");	# install hsignal()
-		if ($Hooks{redirect} eq '')
-		{
-			weechat::print("",weechat::prefix("error")."hook failed. can't enable hook_hsignal() for $prgname.");
-			return 0;
-		}
-	$Hooks{timer} = weechat::hook_timer($default_options{check_buddies} * 1000 * 1, 0, 0, "call_whois_all", "");	# period * millisec(1000) * second(1) * minutes(0)
-		if ($Hooks{timer} eq '')
-		{
-			weechat::print("",weechat::prefix("error")."hook failed. can't enable hook_timer() for $prgname.");
-			if (defined $Hooks{redirect}){
-			  weechat::unhook($Hooks{redirect});
-			  delete $Hooks{redirect};
-			}
-			return 0;
-		}
-      }
-	return 1;
-}
-
-sub unhook_timer
+sub buddylist_file
 {
-    if (defined $Hooks{timer})
-    {
-        weechat::unhook($Hooks{timer});
-        delete $Hooks{timer};
-    }
-    if (defined $Hooks{redirect})
-    {
-        weechat::unhook($Hooks{redirect});
-        delete $Hooks{redirect};
-    }
+    my $file = $opt{"buddylist"} // "";
+    return "" if ($file eq "");
+    return weechat::string_eval_path_home($file, {}, {}, { "directory" => "config" });
 }
 
-sub call_whois_one
+sub buddylist_read
 {
-    my ( $server, $nickname ) = @_;
-    my $hash = { "server" => $server, "pattern" => "whois", "signal" => "buddylist",
-                "count" => "1", "string" => $nickname, "timeout" => $default_options{callback_timeout}, "cmd_filter" => "" };
-    weechat::hook_hsignal_send("irc_redirect_command", $hash);
-    weechat::hook_signal_send("irc_input_send", weechat::WEECHAT_HOOK_SIGNAL_STRING, $server.";;2;;/whois ".$nickname); #server;channel;flags;tags;text
+    my $file = buddylist_file();
+    %buddies = ();
+    if ($file eq "")
+    {
+        print_error("please set a file name: /set plugins.var.perl.$PRGNAME.buddylist");
+        return;
+    }
+    return if (not -e $file);
+    my $fh;
+    if (not open($fh, "<", $file))
+    {
+        print_error("can not read $file: $!");
+        return;
+    }
+    my $line_number = 0;
+    while (my $line = <$fh>)
+    {
+        $line_number++;
+        $line =~ s/^\s+|\s+$//g;
+        next if ($line eq "" or $line =~ /^#/);
+        # "server.nick" (the server name can contain dots: last dot), old format "server,nick"
+        my $pos = rindex($line, ".");
+        $pos = rindex($line, ",") if ($pos < 0);
+        my $server = ($pos > 0) ? substr($line, 0, $pos) : "";
+        my $nick = ($pos > 0) ? substr($line, $pos + 1) : "";
+        if ($server eq "" or not valid_nick($nick))
+        {
+            print_error("$file, line $line_number: invalid entry \"$line\" (format: server.nick)");
+            next;
+        }
+        add_buddy($server, $nick);
+    }
+    close($fh);
 }
 
-# -------------------------------[ redirection ]-------------------------------------
-# calling /whois all x seconds using hook:timer()
-sub call_whois_all{
-my $int_count = 0;
-my $foreach_count = 0;
-	  # sort server and check if server is online
-	  foreach my $server ( sort keys %nick_structure ){				# sort server (a-z)
-	      my $color_server = get_server_status($server);				# get server status
-	      if ($color_server eq $default_options{color_server_offline} or $color_server eq "1"){# server is offline
-		next;									# goto next server
-	      }
-		# sort nick structure and call /whois
-		foreach my $nickname ( keys %{$nick_structure{$server}} ) {		# sort nicks (a-z)
-		  if (not defined $nick_structure{$server}{$nickname}{counter} or $nick_structure{$server}{$nickname}{counter} eq 0){
-		    delete $nick_structure{$server}{$nickname} if ( $nickname eq ":seconds" );	# wrong parsing!?
-		    next if ( $nickname eq ":seconds" );					# wrong parsing!?
-		    $nick_structure{$server}{$nickname}{counter} = 1;
-		    $foreach_count = 1;
-		    $int_count = 1;
-
-		    next if ($server eq "" or $nickname eq "");
-
-		    # calling hsignal(redirect)
-		    my $hash = { "server" => $server, "pattern" => "whois", "signal" => "buddylist",
-				  "count" => "1", "string" => $nickname, "timeout" => $default_options{callback_timeout}, "cmd_filter" => "" };
-		    weechat::hook_hsignal_send("irc_redirect_command", $hash);
-		    weechat::hook_signal_send("irc_input_send", weechat::WEECHAT_HOOK_SIGNAL_STRING, $server.";;2;;/whois ".$nickname); #server;channel;flags;tags;text
-
-		    last;								# jump to end of list
-		  }else{
-		    next;
-		  }
-
-		}
-	  last if ($foreach_count eq 1);
-	  }
-# set counter for each buddy back to zero to start count from beginning
-  if ($int_count eq 0){
-  $int_count = 0;
-	  foreach my $server ( sort keys %nick_structure ){				# sort server (a-z)
-		foreach my $nickname ( sort keys %{$nick_structure{$server}} ) {	# sort nicks (a-z)
-		    $nick_structure{$server}{$nickname}{counter} = 0;
-		}
-	  }
-  $foreach_count = 0;
-  }
+sub buddylist_save
+{
+    my $file = buddylist_file();
+    if ($file eq "")
+    {
+        print_error("please set a file name: /set plugins.var.perl.$PRGNAME.buddylist");
+        return 0;
+    }
+    my $fh;
+    if (not open($fh, ">", "$file.tmp"))
+    {
+        print_error("can not write $file: $!");
+        return 0;
+    }
+    foreach my $server (sort keys %buddies)
+    {
+        foreach my $key (sort keys %{$buddies{$server}})
+        {
+            print $fh "$server.$buddies{$server}{$key}{nick}\n";
+        }
+    }
+    if (not close($fh) or not rename("$file.tmp", $file))
+    {
+        print_error("can not write $file: $!");
+        unlink("$file.tmp");
+        return 0;
+    }
+    return 1;
 }
 
-# backcall from hook_hsignal()
-sub redirect_whois{
-    my ($data, $signal, %hashtable) = ($_[0], $_[1], %{$_[2]});
+sub add_buddy
+{
+    my ($server, $nick) = @_;
+    return 0 if (buddy($server, $nick));
+    $buddies{$server}{irc_lc($nick)} = {
+        "nick"     => $nick,
+        "irc_nick" => $nick,
+        "status"   => $OFFLINE,
+        "channels" => "",
+        "service"  => "",
+        "refresh"  => 1,
+    };
+    return 1;
+}
 
-# for testing purpose, to see whats inside of hashtable
-    if ( $debug_redir_out eq "on" ){
-        while (my($key, $value) = each %hashtable){
-            weechat::print("",$key . " is key with value " .$hashtable{$key});
+sub del_buddy
+{
+    my ($server, $nick) = @_;
+    return 0 if (not buddy($server, $nick));
+    delete $buddies{$server}{irc_lc($nick)};
+    delete $buddies{$server} if (not %{$buddies{$server}});
+    return 1;
+}
+
+# ---------------------------------------------------------------------------
+# bar and bar item
+# ---------------------------------------------------------------------------
+
+sub create_bar
+{
+    return if (weechat::bar_search($PRGNAME) ne "");
+    weechat::bar_new($PRGNAME, "1", "0", "root", "", "left", "horizontal",
+                     "vertical", "0", "0", "default", "default", "default", "default",
+                     "1", $PRGNAME);
+}
+
+sub bar_option
+{
+    my $option = weechat::config_get("weechat.bar.$PRGNAME.$_[0]");
+    return ($option ne "") ? weechat::config_string($option) : "";
+}
+
+# bar on the left or right side: buddies are indented below the server name
+sub bar_on_side
+{
+    my $position = bar_option("position");
+    return ($position eq "" or $position eq "left" or $position eq "right") ? 1 : 0;
+}
+
+sub update_bar_visibility
+{
+    my $bar = weechat::bar_search($PRGNAME);
+    return if ($bar eq "");
+    my $hide = $opt{"hide.bar"} // "on";
+    my $hidden;
+    if ($hide eq "always")
+    {
+        $hidden = "on";
+    }
+    elsif ($hide eq "off")
+    {
+        $hidden = "off";
+    }
+    else
+    {
+        $hidden = (grep { server_connected($_) } keys %buddies) ? "off" : "on";
+    }
+    weechat::bar_set($bar, "hidden", $hidden);
+}
+
+# irc buffers of a server: list of [buffer, number, name, type (channel/private)]
+sub server_buffers
+{
+    my ($server) = @_;
+    my @list = ();
+    my $infolist = weechat::infolist_get("irc_channel", "", $server);
+    return @list if ($infolist eq "");
+    while (weechat::infolist_next($infolist))
+    {
+        my $buffer = weechat::infolist_pointer($infolist, "buffer");
+        next if ($buffer eq "");
+        push(@list, [$buffer,
+                     weechat::buffer_get_integer($buffer, "number"),
+                     weechat::infolist_string($infolist, "name"),
+                     weechat::infolist_integer($infolist, "type")]);
+    }
+    weechat::infolist_free($infolist);
+    return @list;
+}
+
+# numbers of the buffers where the buddy is (channels from the nicklists, query)
+sub buddy_buffers
+{
+    my ($buddy, $buffers) = @_;
+    my %numbers = ();
+    my $query = "";
+    foreach my $nick (unique($buddy->{irc_nick}, $buddy->{nick}))
+    {
+        foreach my $buf (@$buffers)
+        {
+            my ($buffer, $number, $name, $type) = @$buf;
+            if ($type == 0)
+            {
+                $numbers{$number} = 1 if (weechat::nicklist_search_nick($buffer, "", $nick) ne "");
+            }
+            elsif (irc_lc($name) eq irc_lc($nick))
+            {
+                $query = $number;
+            }
+        }
+        last if (%numbers);
+    }
+    return ($query, sort { $a <=> $b } keys %numbers);
+}
+
+sub unique
+{
+    my %seen = ();
+    return grep { defined $_ and $_ ne "" and not $seen{$_}++ } @_;
+}
+
+sub color_option
+{
+    my ($name) = @_;
+    my $value = $opt{$name} // "";
+    $value = $opt{"color.default"} if ($value eq "");
+    $value = "default" if (not defined $value or $value eq "");
+    return weechat::color($value);
+}
+
+# build the bar item; @focus gets the buddies (and their position) for the mouse
+sub build_buddylist_cb
+{
+    my ($data, $item, $window) = @_;
+    @focus = ();
+    my $indent = (bar_on_side() and ($opt{"hide.servername.in.buddylist"} // "off") ne "on") ? "  " : "";
+    my $by_status = (($opt{"sort"} // "") eq "status") ? 1 : 0;
+    my $show_numbers = (($opt{"color.number"} // "") ne "") ? 1 : 0;
+    my @parts = ();     # [text with colors, buddy hash or undef]
+    my $connected_servers = 0;
+
+    foreach my $server (sort keys %buddies)
+    {
+        my $connected = server_connected($server);
+        $connected_servers++ if ($connected);
+        next if (not $connected and ($opt{"color.server.offline"} // "") eq "hide");
+        my @buffers = $connected ? server_buffers($server) : ();
+        my @list = ();
+        foreach my $buddy (values %{$buddies{$server}})
+        {
+            my ($query, @numbers) = $connected ? buddy_buffers($buddy, \@buffers) : ("");
+            if (@numbers and $buddy->{status} == $OFFLINE)
+            {
+                $buddy->{status} = $ONLINE;     # he is in one of our channels
+            }
+            my @all = ();
+            push(@all, "Q:$query") if ($query ne "" and ($opt{"show.query"} // "on") eq "on");
+            push(@all, @numbers);
+            push(@list, [$buddy, join(",", @all), scalar(@numbers)]);
+        }
+        next if (($opt{"hide.server.if.buddies.offline"} // "off") eq "on"
+                 and not grep { $_->[0]{status} != $OFFLINE } @list);
+        if (($opt{"hide.buddy.if.offline"} // "off") eq "on")
+        {
+            @list = grep { $_->[0]{status} != $OFFLINE } @list;
+        }
+        next if (not @list);    # all buddies hidden
+
+        if (($opt{"hide.servername.in.buddylist"} // "off") ne "on")
+        {
+            my $color = $connected ? color_option("color.server") : color_option("color.server.offline");
+            push(@parts, [$color . "$server:", undef]);
+        }
+        @list = sort {
+            ($by_status ? $a->[0]{status} <=> $b->[0]{status} : 0)
+            || $a->[0]{service} cmp $b->[0]{service}
+            || lc($a->[0]{nick}) cmp lc($b->[0]{nick})
+        } @list;
+        my $last_status = -1;
+        my $last_service = "";
+        foreach my $entry (@list)
+        {
+            my ($buddy, $numbers, $in_channels) = @$entry;
+            my $status = $buddy->{status};
+            if ($by_status and $status != $last_status)
+            {
+                my $text = $opt{"text." . $STATUS_NAME{$status}} // "";
+                if ($text ne "")
+                {
+                    push(@parts, [color_option("text.color") . $text, undef]);
+                }
+                $last_status = $status;
+                $last_service = "";
+            }
+            if (($opt{"display.social.net"} // "on") eq "on"
+                and $buddy->{service} ne "" and $buddy->{service} ne $last_service)
+            {
+                my $text = "($buddy->{service})";
+                push(@parts, [color_option("display.social.net.color") . $text, undef]);
+            }
+            $last_service = $buddy->{service};
+            my $color = color_option("color." . $STATUS_NAME{$status});
+            if ($status == $ONLINE and not $in_channels
+                and ($opt{"buddy.on.server"} // "on") eq "on")
+            {
+                $color = color_option("buddy.on.server.color");
+            }
+            my $text = $color . $indent . $buddy->{nick};
+            if ($show_numbers and $numbers ne "")
+            {
+                $text .= weechat::color("reset") . "(" . color_option("color.number") . $numbers
+                    . weechat::color("reset") . ")";
+            }
+            push(@parts, [$text, { "server" => $server, "nick" => $buddy->{irc_nick},
+                                           "status" => $status }]);
         }
     }
 
-    # get nick from hashtable command: /whois nick
-    my (undef, $main_nickname) = split /\s+/, $hashtable{"command"}, 2;
-    # weechat >=0.4.0 and "irc.network.whois_double_nick = on", command is: /whois nick nick
-    if ($weechat_version >= 0x00040000  and  weechat::config_boolean(weechat::config_get("irc.network.whois_double_nick")) == 1){
-        (undef,$main_nickname) = split /\s+/,$main_nickname;
+    if (not @parts)
+    {
+        return "Not connected to a server" if (%buddies and not $connected_servers);
+        return "No buddies: /$PRGNAME add <nick>" if (not %buddies);
+        return "";
     }
+    # one line per entry, also for a bar at the top/bottom: with filling
+    # "horizontal", WeeChat displays the lines separated by spaces, and the
+    # mouse gives the line of the entry (_bar_item_line) in all fillings
+    my @output = ();
+    foreach my $part (@parts)
+    {
+        my ($text, $buddy) = @$part;
+        push(@focus, { %$buddy, "line" => scalar(@output) }) if ($buddy);
+        push(@output, $text . weechat::color("reset"));
+    }
+    return join("\n", @output);
+}
 
-    # timeout error...
-    if ($hashtable{"error"} eq "timeout"){
-        weechat::print("",weechat::prefix("error").
-                    "buddylist: timeout error for server ".
-                    weechat::color(weechat::config_color(weechat::config_get("weechat.color.chat_server"))).
-                    $hashtable{"server"}.
-                    weechat::color("reset").
-                    ". Increase value \"callback.timeout\" (current value: ".
-                    $default_options{callback_timeout} . ")");
+# ---------------------------------------------------------------------------
+# IRC signals
+# ---------------------------------------------------------------------------
+
+sub irc_join_cb
+{
+    my ($data, $signal, $signal_data) = @_;
+    my $server = server_of_signal($signal);
+    my $parsed = parse_message($server, $signal_data);
+    my $buddy = buddy($server, $parsed->{"nick"});
+    if ($buddy)
+    {
+        $buddy->{irc_nick} = $parsed->{"nick"};
+        set_status($buddy, $ONLINE) if ($buddy->{status} == $OFFLINE);
+        redraw();
+    }
+    return weechat::WEECHAT_RC_OK;
+}
+
+# part or kick: the buddy can still be online (other channels): /whois soon
+sub irc_part_cb
+{
+    my ($data, $signal, $signal_data) = @_;
+    my $server = server_of_signal($signal);
+    my $parsed = parse_message($server, $signal_data);
+    my $nick = $parsed->{"nick"};
+    if (($parsed->{"command"} // "") =~ /^kick$/i)
+    {
+        $nick = (split(/ /, $parsed->{"arguments"} // ""))[1];
+    }
+    my $buddy = buddy($server, $nick);
+    if ($buddy)
+    {
+        $buddy->{refresh} = 1;
+        redraw();
+    }
+    return weechat::WEECHAT_RC_OK;
+}
+
+sub irc_quit_cb
+{
+    my ($data, $signal, $signal_data) = @_;
+    my $server = server_of_signal($signal);
+    my $parsed = parse_message($server, $signal_data);
+    redraw() if (set_status(buddy($server, $parsed->{"nick"}), $OFFLINE));
+    return weechat::WEECHAT_RC_OK;
+}
+
+# nick change: the old nick is no longer online, the new one is
+sub irc_nick_cb
+{
+    my ($data, $signal, $signal_data) = @_;
+    my $server = server_of_signal($signal);
+    my $parsed = parse_message($server, $signal_data);
+    my $new = $parsed->{"text"};
+    $new = $parsed->{"arguments"} if (not defined $new or $new eq "");
+    $new = "" if (not defined $new);
+    $new =~ s/^://;
+    my $changed = set_status(buddy($server, $parsed->{"nick"}), $OFFLINE);
+    my $buddy = buddy($server, $new);
+    if ($buddy)
+    {
+        $buddy->{irc_nick} = $new;
+        $changed = 1 if (set_status($buddy, $ONLINE));
+    }
+    redraw() if ($changed);
+    return weechat::WEECHAT_RC_OK;
+}
+
+# away-notify (IRCv3): a nick of one of our channels is away or back
+# ":nick!user@host AWAY :message" = away, ":nick!user@host AWAY" = back
+sub irc_away_cb
+{
+    my ($data, $signal, $signal_data) = @_;
+    my $server = server_of_signal($signal);
+    my $parsed = parse_message($server, $signal_data);
+    my $buddy = buddy($server, $parsed->{"nick"});
+    if ($buddy)
+    {
+        my $away = (($parsed->{"arguments"} // "") =~ /\S/) ? 1 : 0;
+        $buddy->{irc_nick} = $parsed->{"nick"} if (irc_lc($parsed->{"nick"}) eq irc_lc($buddy->{nick}));
+        redraw() if (set_status($buddy, $away ? $AWAY : $ONLINE));
+    }
+    return weechat::WEECHAT_RC_OK;
+}
+
+# answer of /who (away check of WeeChat):
+# :server 352 me #channel user host server nick H|G :0 real name
+sub irc_352_cb
+{
+    my ($data, $signal, $signal_data) = @_;
+    my $server = server_of_signal($signal);
+    my $parsed = parse_message($server, $signal_data);
+    my @args = split(/ /, $parsed->{"arguments"} // "");
+    return weechat::WEECHAT_RC_OK if (@args < 7);
+    my $buddy = buddy($server, $args[5]);
+    if ($buddy)
+    {
+        $buddy->{irc_nick} = $args[5];
+        redraw() if (set_status($buddy, (substr($args[6], 0, 1) eq "G") ? $AWAY : $ONLINE));
+    }
+    return weechat::WEECHAT_RC_OK;
+}
+
+# the nicklist of a channel has changed: redraw if it is a buddy
+sub nicklist_cb
+{
+    my ($data, $signal, $signal_data) = @_;
+    my ($buffer, $nick) = split(/,/, $signal_data // "", 2);
+    return weechat::WEECHAT_RC_OK if (not defined $nick or $buffer eq "");
+    return weechat::WEECHAT_RC_OK if (weechat::buffer_get_string($buffer, "plugin") ne "irc");
+    my $server = weechat::buffer_get_string($buffer, "localvar_server");
+    my $buddy = buddy($server, $nick);
+    if ($buddy)
+    {
+        # the nicklist is case-sensitive: remember how the nick is really written
+        $buddy->{irc_nick} = $nick if ($signal eq "nicklist_nick_added");
+        redraw();
+    }
+    return weechat::WEECHAT_RC_OK;
+}
+
+sub server_connected_cb
+{
+    my ($data, $signal, $server) = @_;
+    # the MONITOR list is empty after a connection: add the buddies
+    delete $monitored{$server // ""};
+    weechat::hook_timer(5000, 0, 1, "monitor_timer_cb", $server // "");
+    update_bar_visibility();
+    redraw();
+    return weechat::WEECHAT_RC_OK;
+}
+
+sub server_disconnected_cb
+{
+    my ($data, $signal, $server) = @_;
+    delete $monitored{$server};
+    if (exists $buddies{$server})
+    {
+        set_status($_, $OFFLINE) foreach (values %{$buddies{$server}});
+    }
+    update_bar_visibility();
+    redraw();
+    return weechat::WEECHAT_RC_OK;
+}
+
+sub buffer_changed_cb
+{
+    redraw();
+    return weechat::WEECHAT_RC_OK;
+}
+
+sub upgrade_ended_cb
+{
+    update_bar_visibility();
+    redraw();
+    return weechat::WEECHAT_RC_OK;
+}
+
+# ---------------------------------------------------------------------------
+# MONITOR (IRCv3): the server tells us when a buddy comes online or goes offline
+# ---------------------------------------------------------------------------
+
+sub monitor_enabled
+{
+    my ($server) = @_;
+    return (($opt{"use.monitor"} // "on") eq "on"
+            and weechat::info_get("irc_server_isupport", "$server,MONITOR") eq "1");
+}
+
+# nicks of the /notify list of WeeChat (they also use MONITOR, we must not touch them)
+sub notify_nicks
+{
+    my ($server) = @_;
+    my %nicks = ();
+    my $infolist = weechat::infolist_get("irc_notify", "", $server);
+    return %nicks if ($infolist eq "");
+    while (weechat::infolist_next($infolist))
+    {
+        $nicks{irc_lc(weechat::infolist_string($infolist, "nick"))} = 1
+            if (weechat::infolist_string($infolist, "server_name") eq $server);
+    }
+    weechat::infolist_free($infolist);
+    return %nicks;
+}
+
+# "MONITOR + a,b,c" or "MONITOR - a,b,c" (several lines if needed)
+sub send_monitor
+{
+    my ($server, $action, @nicks) = @_;
+    while (@nicks)
+    {
+        my @chunk = ();
+        my $length = 0;
+        while (@nicks and (not @chunk or $length + length($nicks[0]) + 1 <= 400))
+        {
+            $length += length($nicks[0]) + 1;
+            push(@chunk, shift(@nicks));
+        }
+        weechat::hook_signal_send("irc_input_send", weechat::WEECHAT_HOOK_SIGNAL_STRING,
+                                  "$server;;priority_low;;/quote MONITOR $action " . join(",", @chunk));
+    }
+}
+
+# add all buddies of a server to the MONITOR list (also to resync: the server
+# answers with the status of each nick)
+sub monitor_sync
+{
+    my ($server) = @_;
+    return if (not exists $buddies{$server} or not server_connected($server)
+               or not monitor_enabled($server));
+    my @nicks = map { $_->{irc_nick} } sort { $a->{nick} cmp $b->{nick} } values %{$buddies{$server}};
+    $monitored{$server}{irc_lc($_)} ||= 1 foreach (@nicks);
+    send_monitor($server, "+", @nicks);
+}
+
+sub monitor_add
+{
+    my ($server, @nicks) = @_;
+    return if (not server_connected($server) or not monitor_enabled($server));
+    $monitored{$server}{irc_lc($_)} ||= 1 foreach (@nicks);
+    send_monitor($server, "+", @nicks);
+}
+
+sub monitor_remove
+{
+    my ($server, @nicks) = @_;
+    return if (not exists $monitored{$server});
+    my %notify = notify_nicks($server);
+    my @remove = grep { delete $monitored{$server}{irc_lc($_)} and not $notify{irc_lc($_)} } @nicks;
+    send_monitor($server, "-", @remove) if (@remove and server_connected($server));
+}
+
+sub monitor_timer_cb
+{
+    my ($data) = @_;
+    foreach my $server (sort keys %buddies)
+    {
+        monitor_sync($server) if ($data eq "" or $data eq $server);
+    }
+    return weechat::WEECHAT_RC_OK;
+}
+
+# the /notify list of a server has changed: WeeChat has sent "MONITOR C" (that
+# clears the whole MONITOR list, also our buddies): add them again
+sub notify_option_cb
+{
+    my ($data, $option, $value) = @_;
+    if ($option =~ /^irc\.server\.(.+)\.notify$/ and exists $buddies{$1})
+    {
+        delete $monitored{$1};
+        weechat::hook_timer(2000, 0, 1, "monitor_timer_cb", $1);
+    }
+    return weechat::WEECHAT_RC_OK;
+}
+
+# ":server 730 me :nick1!user@host,nick2!user@host" (online)
+# ":server 731 me :nick1,nick2" (offline)
+# our buddies are removed from the message (WeeChat would display them), the
+# other nicks (/notify of WeeChat, other scripts) are left in the message
+sub monitor_modifier_cb
+{
+    my ($data, $modifier, $server, $string) = @_;
+    return $string if ($string !~ /^(.*? (73[01]) \S+ :)(.*)$/);
+    my ($start, $numeric, $list) = ($1, $2, $3);
+    my %notify = notify_nicks($server);
+    my @keep = ();
+    my $changed = 0;
+    foreach my $entry (split(/,/, $list))
+    {
+        my ($nick) = split(/!/, $entry, 2);
+        my $buddy = buddy($server, $nick);
+        if (not $buddy or not $monitored{$server}{irc_lc($nick)})
+        {
+            push(@keep, $entry);
+            next;
+        }
+        $monitored{$server}{irc_lc($nick)} = 2;     # status received
+        if ($numeric eq "730")
+        {
+            $buddy->{irc_nick} = $nick if (irc_lc($nick) eq irc_lc($buddy->{nick}));
+            if ($buddy->{status} == $OFFLINE)
+            {
+                set_status($buddy, $ONLINE);
+                $buddy->{refresh} = 1;      # /whois soon (away, network)
+                $changed = 1;
+            }
+        }
+        else
+        {
+            $changed = 1 if (set_status($buddy, $OFFLINE));
+        }
+        push(@keep, $entry) if ($notify{irc_lc($nick)});
+    }
+    redraw() if ($changed);
+    return @keep ? $start . join(",", @keep) : "";
+}
+
+# ":server 734 me 100 nick1,nick2 :Monitor list is full": /whois for these nicks
+sub monitor_full_modifier_cb
+{
+    my ($data, $modifier, $server, $string) = @_;
+    if ($string =~ / 734 \S+ \S+ (\S+)/)
+    {
+        delete $monitored{$server}{irc_lc($_)} foreach (split(/,/, $1));
+    }
+    return $string;
+}
+
+# ---------------------------------------------------------------------------
+# /whois with redirection: one buddy every "check.buddies" seconds (buddies
+# watched with MONITOR only when they are online, for the away status)
+# ---------------------------------------------------------------------------
+
+sub interval_option
+{
+    my $value = $opt{$_[0]} // "0";
+    return ($value =~ /^\d+$/) ? $value : 0;
+}
+
+sub setup_whois
+{
+    foreach my $name (keys %hooks)
+    {
+        weechat::unhook($hooks{$name});
+    }
+    %hooks = ();
+    return if (($opt{"use.redirection"} // "on") ne "on");
+    $hooks{"hsignal_whois"} = weechat::hook_hsignal("irc_redirection_${PRGNAME}_whois", "whois_result_cb", "");
+    my $whois = interval_option("check.buddies");
+    $hooks{"timer_whois"} = weechat::hook_timer($whois * 1000, 0, 0, "whois_timer_cb", "") if ($whois > 0);
+}
+
+sub redirect_timeout
+{
+    my $timeout = interval_option("callback.timeout");
+    return ($timeout > 0) ? $timeout : 60;
+}
+
+# displayed again only after "timeout.message.interval" minutes (a slow server,
+# for example on I2P or Tor, can have timeouts again and again)
+sub show_timeout
+{
+    my ($server) = @_;
+    my $interval = interval_option("timeout.message.interval");
+    if ($timeout_shown{$server})
+    {
+        return if ($interval == 0 or time() - $timeout_shown{$server} < $interval * 60);
+    }
+    print_error("timeout for /whois on server $server (option callback.timeout: "
+                . redirect_timeout() . "); late answers are used and not displayed"
+                . ($interval ? " (next message in $interval minutes at the earliest,"
+                   . " option timeout.message.interval)" : " (message displayed only once)"));
+    $timeout_shown{$server} = time();
+}
+
+# numerics of a /whois answer
+my @WHOIS_NUMERICS = qw(276 301 307 310 311 312 313 317 318 319 320 330 335 338 378 379 401 671);
+
+# late answer of a /whois (after the timeout): use it, do not display it
+sub late_whois_modifier_cb
+{
+    my ($data, $modifier, $server, $string) = @_;
+    return $string if (not $late{$server} or not %{$late{$server}});
+    my $parsed = parse_message($server, $string);
+    my ($me, $nick) = split(/ /, $parsed->{"arguments"} // "");
+    my $key = irc_lc($nick // "");
+    my $entry = $late{$server}{$key};
+    return $string if (not $entry);
+    if (time() > $entry->[0])
+    {
+        delete $late{$server}{$key};
+        return $string;
+    }
+    push(@{$entry->[1]}, $string);
+    if (($parsed->{"command"} // "") eq "318")
+    {
+        delete $late{$server}{$key};
+        my $buddy = buddy($server, $nick);
+        apply_whois($server, $nick, $buddy, join("\n", @{$entry->[1]})) if ($buddy);
+    }
+    return "";
+}
+
+sub whois_timer_cb
+{
+    my @candidates = ();
+    foreach my $server (sort keys %buddies)
+    {
+        next if (not server_connected($server));
+        foreach my $key (sort keys %{$buddies{$server}})
+        {
+            my $buddy = $buddies{$server}{$key};
+            # watched with MONITOR: a /whois is only needed when he is online
+            # (or as long as the server has not sent his status, for example if
+            # the nick was already in the MONITOR list of /notify)
+            next if ($buddy->{status} == $OFFLINE and ($monitored{$server}{$key} // 0) == 2);
+            push(@candidates, [$server, $buddy]);
+        }
+    }
+    # only one /whois per server at the same time (slow servers): no new
+    # /whois on a server as long as the last one has no answer
+    my $now = time();
+    @candidates = grep { not $pending{$_->[0]} or $now - $pending{$_->[0]}[1] > redirect_timeout() + 10 }
+        @candidates;
+    return weechat::WEECHAT_RC_OK if (not @candidates);
+    # buddies with a change (join, part, new buddy) first, then all in turn
+    my ($next) = grep { $_->[1]{refresh} } @candidates;
+    if (not $next)
+    {
+        $whois_index = 0 if ($whois_index >= @candidates);
+        $next = $candidates[$whois_index++];
+    }
+    my ($server, $buddy) = @$next;
+    $buddy->{refresh} = 0;
+    send_whois($server, $buddy->{irc_nick});
+    return weechat::WEECHAT_RC_OK;
+}
+
+sub send_whois
+{
+    my ($server, $nick) = @_;
+    $pending{$server} = [irc_lc($nick), time()];
+    weechat::hook_hsignal_send("irc_redirect_command",
+                               { "server" => $server, "pattern" => "whois", "signal" => $PRGNAME,
+                                 "count" => "1", "string" => $nick, "timeout" => redirect_timeout(),
+                                 "cmd_filter" => "" });
+    weechat::hook_signal_send("irc_input_send", weechat::WEECHAT_HOOK_SIGNAL_STRING,
+                              "$server;;2;;/whois $nick");
+}
+
+sub whois_result_cb
+{
+    my ($data, $signal, $hashtable) = @_;
+    my $server = $hashtable->{"server"} // "";
+    my $output = $hashtable->{"output"} // "";
+    my $error = $hashtable->{"error"} // "";
+    if ($debug)
+    {
+        weechat::print("", "$PRGNAME: $_ = " . ($hashtable->{$_} // "")) foreach (sort keys %$hashtable);
+    }
+    # the nick of the /whois: last word of the command ("/whois nick" or "/whois nick nick")
+    my $nick = (split(/\s+/, $hashtable->{"command"} // ""))[-1] // "";
+    $nick =~ s/^://;
+    my $buddy = buddy($server, $nick);
+    delete $pending{$server};
+    if ($error ne "")
+    {
+        if ($error eq "timeout")
+        {
+            show_timeout($server);
+            # the answer can still come: use it, but do not display it
+            $late{$server}{irc_lc($nick)} = [time() + 300, []] if ($buddy);
+        }
         return weechat::WEECHAT_RC_OK;
     }
-
-    # check if buddy is online and look for visiting channels
-    my $rfc_319 = "319";							# rfc number containing channels
-    my ( $nickname,$channel_name ) = parse_redirect($hashtable{"server"},$rfc_319,$hashtable{"output"});	# check redirection output for channels
-    return weechat::WEECHAT_RC_OK if ( $channel_name eq -1 );		# -1 = buddy not online
-
-    if ($channel_name eq -2 and exists $nick_structure{$hashtable{"server"}}{$main_nickname}){
-        my $sorted_numbers = check_query_buffer($hashtable{"server"},$main_nickname,"");
-        $nick_structure{$hashtable{"server"}}{$main_nickname}{buffer} = "()" if ($sorted_numbers eq "");	# buddy online but not in a channel
-        $nick_structure{$hashtable{"server"}}{$main_nickname}{buffer} = $sorted_numbers if ($sorted_numbers ne ""); # /query buffer open
-    }else{
-        check_for_channels($hashtable{"server"}, $main_nickname, $channel_name);
-    }
-
-    weechat::bar_item_update($prgname);
-return weechat::WEECHAT_RC_OK;
+    apply_whois($server, $nick, $buddy, $output) if ($buddy);
+    return weechat::WEECHAT_RC_OK;
 }
 
-# compare if your buddy is in same channels you are already in. channel-number(s) will be saved in nick_structure(buffer)
-sub check_for_channels{
-    my ($server, $nickname, $channel_name) = @_;
-    return if (not exists $nick_structure{$server}{$nickname}); # does nick exists in nick_structure? NO?
+# status of a buddy from the lines of a /whois
+sub apply_whois
+{
+    my ($server, $nick, $buddy, $output) = @_;
+    my %whois = parse_whois($server, $output);
+    my $changed = 0;
+    if (not $whois{online} or $whois{bitlbee_offline})
+    {
+        $changed = set_status($buddy, $OFFLINE);
+    }
+    else
+    {
+        my $target = $buddy;
+        if (($opt{"display.original.nick"} // "off") eq "on" and $whois{account} ne ""
+            and irc_lc($whois{account}) ne irc_lc($nick) and buddy($server, $whois{account}))
+        {
+            # logged in as another buddy: status for that buddy, this nick is an alias
+            $target = buddy($server, $whois{account});
+            $changed = 1 if (set_status($buddy, $OFFLINE));
+        }
+        # only another case of the same nick (never a different nick from the server)
+        $target->{irc_nick} = $whois{nick}
+            if ($target == $buddy and irc_lc($whois{nick}) eq irc_lc($buddy->{nick}));
+        $target->{channels} = $whois{channels};
+        $changed = 1 if (set_status($target, $whois{away} ? $AWAY : $ONLINE));
+        my $service = (($opt{"display.social.net"} // "on") eq "on") ? $whois{service} : "";
+        if ($target->{service} ne $service)
+        {
+            $target->{service} = $service;
+            $changed = 1;
+        }
+    }
+    redraw() if ($changed);
+    return weechat::WEECHAT_RC_OK;
+}
 
-    $nick_structure{$server}{$nickname}{buf_name} = "";         # delete
-    $channel_name =~ s/:|@|!|\+//g;                             # kill channel-modes (not needed for channelname)
-
-    $nick_structure{$server}{$nickname}{buf_name} = $channel_name;# save name of visit channels
-    my @array=split(/ /,$channel_name);                         # split channelnames into array
-
-    # check out if buddy is in same channels as you are
-    my @buf_count;
-    $nick_structure{$server}{$nickname}{buffer} = "()";		# delete buffer number in nick_structure{buffer]
-
-    foreach (@array){
-        my $buffer_pointer = weechat::buffer_search("irc", $server . "." . $_);
-        if ($buffer_pointer ne ""){					# buffer exists?
-            my $buffer_number = search_buffer_number($buffer_pointer);# check if buddy is in same channels as you
-            if ($buffer_number ne 0){
-                push @buf_count,($buffer_number) ;
-                # check if option "color.number" has valid entry and write buffer number to nick_structure
-                if ($default_options{color_number} ne ""){		# color for color_number set?
-                    @buf_count = del_double(@buf_count);
-                    my $sorted_numbers = join(",",sort{$a<=>$b}(@buf_count));		# channel numbers (1,2....)
-                    $sorted_numbers = check_query_buffer($server,$nickname,$sorted_numbers);
-                    $nick_structure{$server}{$nickname}{buffer} = $sorted_numbers;# save buffer number in nick_structure{buffer]
+# read the lines of a /whois
+sub parse_whois
+{
+    my ($server, $output) = @_;
+    my %whois = ("online" => 0, "away" => 0, "nick" => "", "channels" => "", "account" => "",
+                 "service" => "", "bitlbee_offline" => 0);
+    my @channels = ();
+    my $prefixes = weechat::info_get("irc_server_isupport_value", "$server,PREFIX") // "";
+    $prefixes = ($prefixes =~ /^\([^)]*\)(.+)$/) ? $1 : "~&@%+";
+    my $chantypes = weechat::info_get("irc_server_isupport_value", "$server,CHANTYPES") // "";
+    $chantypes = "#&" if ($chantypes eq "");
+    foreach my $line (split(/\n/, $output))
+    {
+        my $parsed = parse_message($server, $line);
+        my $command = $parsed->{"command"} // "";
+        my ($params, $text) = split(/ :/, $parsed->{"arguments"} // "", 2);
+        my @args = split(/ /, $params // "");
+        $text //= "";
+        if ($command eq "311")
+        {
+            $whois{online} = 1;
+            $whois{nick} = $args[1] // "";
+        }
+        elsif ($command eq "301")
+        {
+            $whois{away} = 1;
+            $whois{bitlbee_offline} = 1 if ($text =~ /^(User is offline|Offline)$/);
+        }
+        elsif ($command eq "319")
+        {
+            foreach my $channel (split(/ /, $text))
+            {
+                # remove prefixes (@, +, ~, ...), but not the first character of the channel
+                while (length($channel) > 1 and index($prefixes, substr($channel, 0, 1)) >= 0
+                       and index($prefixes . $chantypes, substr($channel, 1, 1)) >= 0)
+                {
+                    $channel = substr($channel, 1);
                 }
+                push(@channels, $channel);
             }
-        }elsif ($nick_structure{$server}{$nickname}{buffer} eq "()"){# buddy online but not in a channel you are in
-            my $sorted_numbers = check_query_buffer($server,$nickname,"");
-            $nick_structure{$server}{$nickname}{buffer} = "()" if ($sorted_numbers eq "");
-            $nick_structure{$server}{$nickname}{buffer} = $sorted_numbers if ($sorted_numbers ne "");
+        }
+        elsif ($command eq "330")
+        {
+            $whois{account} = $args[2] // "";
+        }
+        elsif ($command eq "312")
+        {
+            # bitlbee: "312 me nick server :jabber network"
+            if ($text =~ /^(msn|jabber|yahoo)\b/)
+            {
+                $whois{service} = $1;
+                $whois{service} = "facebook" if ($1 eq "jabber" and $output =~ /chat\.facebook\.com/);
+            }
+        }
+    }
+    # only printed with /buddylist list: no control characters (colors), limited
+    $whois{channels} = substr(join(" ", unique(grep { !/[\x00-\x1f\x7f]/ } @channels)), 0, 500);
+    return %whois;
+}
+
+# ---------------------------------------------------------------------------
+# command, completion
+# ---------------------------------------------------------------------------
+
+sub command_cb
+{
+    my ($data, $buffer, $args) = @_;
+    my @argv = split(/\s+/, $args // "");
+    shift(@argv) if (@argv and $argv[0] eq "");
+    my $cmd = lc(shift(@argv) // "");
+
+    if ($cmd eq "list")
+    {
+        buddylist_print();
+        return weechat::WEECHAT_RC_OK;
+    }
+    if ($cmd ne "add" and $cmd ne "del")
+    {
+        weechat::command("", "/help $PRGNAME");
+        return weechat::WEECHAT_RC_OK;
+    }
+    my $server = weechat::buffer_get_string($buffer, "localvar_server");
+    if (@argv >= 2 and $argv[0] eq "-server")
+    {
+        shift(@argv);
+        $server = shift(@argv);
+    }
+    if (not defined $server or $server eq "")
+    {
+        print_error("no server: use this command in an IRC buffer or with \"-server <name>\"");
+        return weechat::WEECHAT_RC_ERROR;
+    }
+    if (not @argv)
+    {
+        print_error("missing nick: /$PRGNAME $cmd [-server <server>] <nick> [<nick>...]");
+        return weechat::WEECHAT_RC_ERROR;
+    }
+    my $changed = 0;
+    foreach my $nick (@argv)
+    {
+        if ($cmd eq "add")
+        {
+            if (not valid_nick($nick))
+            {
+                print_error("invalid nick: \"$nick\"");
+            }
+            elsif (add_buddy($server, $nick))
+            {
+                weechat::print("", "$PRGNAME: buddy \"$nick\" added (server: $server)");
+                monitor_add($server, $nick);
+                $changed = 1;
+            }
+            else
+            {
+                print_error("\"$nick\" is already in the buddylist (server: $server)");
+            }
+        }
+        else
+        {
+            if (del_buddy($server, $nick))
+            {
+                weechat::print("", "$PRGNAME: buddy \"$nick\" removed (server: $server)");
+                monitor_remove($server, $nick);
+                $changed = 1;
+            }
+            else
+            {
+                print_error("\"$nick\" is not in the buddylist (server: $server)");
+            }
+        }
+    }
+    if ($changed)
+    {
+        buddylist_save();
+        update_bar_visibility();
+        redraw();
+    }
+    return weechat::WEECHAT_RC_OK;
+}
+
+sub buddylist_print
+{
+    weechat::print("", "$PRGNAME: " . weechat::color("green") . "server" . weechat::color("reset")
+                   . "." . weechat::color("lightgreen") . "nick" . weechat::color("reset")
+                   . " (status) channels:");
+    if (not %buddies)
+    {
+        weechat::print("", "  (no buddies)");
+        return;
+    }
+    foreach my $server (sort keys %buddies)
+    {
+        foreach my $key (sort keys %{$buddies{$server}})
+        {
+            my $buddy = $buddies{$server}{$key};
+            my $status = $STATUS_NAME{$buddy->{status}};
+            weechat::print("", "  " . weechat::color("green") . $server . weechat::color("reset")
+                           . "." . weechat::color("lightgreen") . $buddy->{nick}
+                           . weechat::color("reset")
+                           . ($buddy->{service} ne "" ? " ($buddy->{service})" : "")
+                           . " (" . color_option("color.$status") . $status
+                           . weechat::color("reset") . ")"
+                           . ($buddy->{channels} ne "" ? " $buddy->{channels}" : ""));
         }
     }
 }
 
-# delete double entries
-sub del_double{
-  my %all=();
-  @all{@_}=1;
-  return (keys %all);
-}
-
-# looking for /query buffer
-sub check_query_buffer{
-my ($server,$nickname,$sorted_numbers) = @_;
-
-return $sorted_numbers if ($default_options{show_query} ne "on");
-
-my $buffer_pointer = weechat::buffer_search("irc", $server . "." . $nickname);
-if ($buffer_pointer ne ""){
-    my $buffer_number = search_buffer_number($buffer_pointer);
-    if ($sorted_numbers ne ""){
-        $sorted_numbers = "Q:" . $buffer_number . "," . $sorted_numbers;
-    }else{
-        $sorted_numbers = "Q:" . $buffer_number;
-    }
-}
-
-return $sorted_numbers;
-}
-# search buffer
-sub search_buffer_number{
-my ( $buffer_name ) = @_;
-  my $infolist_buffer = weechat::infolist_get("buffer",$buffer_name,"");	# get infolist_pointer for buffer
-  weechat::infolist_next($infolist_buffer);
-  my $buffer_number = weechat::infolist_integer($infolist_buffer,"number");	# get buffer_number
-  weechat::infolist_free($infolist_buffer);					# don't forget to free infolist ;-)
-
-return $buffer_number;
-}
-
-# checks if buddy is connected to server and look for $rfc line from /whois redirection
-# :anthony.freenode.net 330 mynick 2nd_nick 1st_nick :is logged in as		# [2nd_nick] is logged in as 1st_nick
-sub parse_redirect{
-my ( $servername,$rfc,$args ) = @_;
-
-return ("",-1) if (not defined $servername or $servername eq "");
-  # nick is not online
-  my $rfc_401 = " 401 ";							# No such nick/channel
-  $args =~ /($rfc_401)(.*?) (.*?) (.*)\n/;
-  if (defined $1 and $1 eq $rfc_401 and defined $3){
-	$nick_structure{$servername}{$3}{status} = 2;				# buddy offline
-	$nick_structure{$servername}{$3}{buffer} = "";				# clear buffer number
-	$nick_structure{$servername}{$3}{buf_name} = "";			# clear name of buffer
-    return ("",-1);
-  }
-
-  my $rfc_301 = " 301 ";							# nick :away
-### part for bitlbee
-  # bitlbee offline check
-  # :localhost 312 nils_2 nickname mail@gmail.com. :jabber network
-  # :localhost 301 nils_2 nickname :User is offline
-  my $rfc_312 = " 312 ";							# 312 nick server :info
-  my $offline_text = "(:User is offline|:Offline)\n";				# (bitlbee|bitlbee-libpurple)
-  my $network = "(:msn|:jabber|:yahoo)";					# possible networks
-  my ($a1,$a2,$a3,$a4)  = "";
-  ($a1,$a2,$a3,$a4) = ($args =~ /(.*)($rfc_312)(.*)($network)/);
-  if ( defined $a4 and $a4 ne ""){
-    ($a1,$a2,$a3,$a4) = "";
-    ($a1,$a2,$a3,$a4) = ($args =~ /($rfc_301)(.*?) (.*?) ($offline_text)/);
-    if ( defined $a4 and $a4 ne ""){
-	$nick_structure{$servername}{$a3}{status} = 2;				# buddy offline on bitlbee
-	$nick_structure{$servername}{$a3}{buffer} = "";				# clear buffer number
-	$nick_structure{$servername}{$a3}{buf_name} = "";			# clear name of buffer
-	return ("",-1);
-    }
-  }
-
-  # bitlbee: add a tag for msn/jabber/facebook to display in buddylist
-    ($a1,$a2,$a3,$a4) = "";
-  my ($a5,$a6)  = "";
-  ($a1,$a2,$a3,$a4,$a5,$a6) = ($args =~ /(.*)($rfc_312)(.*?) (.*?) (.*)($network)/);
-
-if ( $default_options{display_social_net} eq "on" ){
-  if ( defined $a6 ){
-    my ($string) = split / /,$a6;                                               # get first word from network
-    if ( $string eq ":msn" ){
-        $nick_structure{$servername}{$a4}{bitlbee_service} = "msn";
-    }elsif ( $string eq ":jabber" ){
-        $nick_structure{$servername}{$a4}{bitlbee_service} = "jabber";
-        $nick_structure{$servername}{$a4}{bitlbee_service} = "facebook" if ( index($args,"chat.facebook.com") ne "-1" );
-    }elsif ( $string eq ":yahoo" ){
-        $nick_structure{$servername}{$a4}{bitlbee_service} = "yahoo";
-    }else{
-        $nick_structure{$servername}{$a4}{bitlbee_service} = "";                # no unknown service
-    }
-  }
-}elsif( defined $a6 ){
-        $nick_structure{$servername}{$a4}{bitlbee_service} = "";                # no unknown service
-}
-
-### bitlbee part end
-
-if ( $default_options{display_original_nick} eq "on" ){
-  my $rfc_330 = " 330 ";							# nick :is logged in as
-  # check if nick has a different nick name (/nick blafasel)
-  $args =~ /($rfc_330)(.*?) (.*?) (.*?) :(.*)\n/;				# non-greedy
-    my $nickname_as = $3;
-    my $nickname = $4;
-
-    if ( defined $nickname_as and defined $nickname and $nickname_as ne $nickname ){
-      if ( exists $nick_structure{$servername}{$nickname} ){
-	$args =~ /($rfc_301)/;
-	if (defined $1 and $1 eq $rfc_301){					# buddy is away
-	  return ($nickname,-1) if (not defined $nickname or not exists $nick_structure{$servername}{$nickname});		# does nick exists in nick_structure? NO?
-	  $nick_structure{$servername}{$nickname}{status} = 1;			# buddy away
-	  $nick_structure{$servername}{$nickname_as}{status} = 2 if (exists $nick_structure{$servername}{$nickname_as} ); 		# set alias nick to offline
-	}else{
-	  return ($nickname,-1) if (not defined $nickname or not exists $nick_structure{$servername}{$nickname});		# does nick exists in nick_structure? NO?
-	  $nick_structure{$servername}{$nickname}{status} = 0;			# buddy is online
-	  $nick_structure{$servername}{$nickname_as}{status} = 2 if (exists $nick_structure{$servername}{$nickname_as} ); 		# set alias nick to offline
-	}
-      }elsif ( exists $nick_structure{$servername}{$nickname_as} ){
-	$args =~ /($rfc_301)/;
-	if (defined $1 and $1 eq $rfc_301){					# buddy is away
-	  return ($nickname_as,-1) if (not defined $nickname_as or not exists $nick_structure{$servername}{$nickname_as});		# does nick exists in nick_structure? NO?
-	  $nick_structure{$servername}{$nickname_as}{status} = 1;		# buddy away
-	  $nickname = $nickname_as;
-	}else{
-	  return ($nickname_as,-1) if (not defined $nickname_as or not exists $nick_structure{$servername}{$nickname_as});		# does nick exists in nick_structure? NO?
-	  $nick_structure{$servername}{$nickname_as}{status} = 0;		# buddy is online
-	  $nickname = $nickname_as;
-	}
-      }
-
-	  $rfc = " " . $rfc . " ";						# space at beginning and end of requested rfc
-
-	  if ($args =~ /($rfc)(.*?) (.*?) (.*)\n/){				# non-greedy
-	  if (not defined $4){
-	    return ($nickname,-2);						# buddy online but not visiting a channel
-	  }
-	    return ($nickname,$4);						# return data (for example channel names)
-	  }else{
-	    return ($nickname,-2);						# buddy online but not visiting a channel
-	  }
-    }
-}
-
-# get nick name ($rfc_311)
-my $nickname2;
-my $parsed_hash = weechat::info_get_hashtable("irc_message_parse", { "message" => $args });
-if ($parsed_hash) {
-    my $parsed_message = $parsed_hash->{'message_without_tags'};
-    if ($parsed_message =~ /^\S+ 311 \S+ (\S+)/) {      # gets the nickname
-        $nickname2 = $1;
-        if ($debug_redir_out eq "on") {
-                weechat::print("", "Parsed nickname: $nickname2");      # DEBUG
-            }
-    } else {
-        if ($debug_redir_out eq "on") {
-                weechat::print("", "Failed to extract nickname from: $parsed_message");      # DEBUG
-            }
-    }
-} else {
-    if ($debug_redir_out eq "on") {
-            weechat::print("", "Failed to parse: $args");       # DEBUG
+sub completion_cb
+{
+    my ($data, $completion_item, $buffer, $completion) = @_;
+    my $server = weechat::buffer_get_string($buffer, "localvar_server");
+    # "/buddylist del -server <server> ...": buddies of that server
+    my $args = weechat::completion_get_string($completion, "args") // "";
+    $server = $1 if ($args =~ /(?:^|\s)-server\s+(\S+)\s/);
+    if ($server ne "" and exists $buddies{$server})
+    {
+        foreach my $buddy (values %{$buddies{$server}})
+        {
+            weechat::completion_list_add($completion, $buddy->{nick}, 1,
+                                         weechat::WEECHAT_LIST_POS_SORT);
         }
-}
-
-
-  # check nick away....
-  $args =~ /($rfc_301)/;
-  if (defined $1 and $1 eq $rfc_301){						# buddy is away
-	return ($nickname2,-1) if (not defined $nickname2 or not exists $nick_structure{$servername}{$nickname2});		# does nick exists in nick_structure? NO?
-	$nick_structure{$servername}{$nickname2}{status} = 1;			# buddy away
-  }else{
-	return ($nickname2,-1) if (not defined $nickname2 or not exists $nick_structure{$servername}{$nickname2});		# does nick exists in nick_structure? NO?
-	$nick_structure{$servername}{$nickname2}{status} = 0;			# buddy is online
-  }
-
-  $rfc = " " . $rfc . " ";							# space at beginning and end of requested rfc
-  $args =~ /($rfc)(.*?) (.*?) (.*)\n/;						# non-greedy
-  if (not defined $4){
-    return ($nickname2,-2);							# buddy online but not visiting a channel
-  }
-return ($nickname2,$4);								# return data (for example channel names)
-}
-
-sub buddy_list_completion_cb{
-my ($data, $completion_item, $buffer, $completion) = @_;
-
-
-my $infolist = weechat::infolist_get("buffer",$buffer,"");
-weechat::infolist_next($infolist);
-my $irc_name = weechat::infolist_string($infolist, "name");
-weechat::infolist_free($infolist);
-
-return weechat::WEECHAT_RC_OK if ( $irc_name eq "weechat");                     # core buffer
-my ( $server, $channel ) = split(/\./, $irc_name);                              # split server.#channel
-return weechat::WEECHAT_RC_OK if ( not defined $channel );                      # iset, infolist buffer etc.
-$server = $channel if ( $server eq "server");                                   # are we in server buffer?
-
-  foreach my $nickname ( keys %{$nick_structure{$server}} ) {
-    weechat::completion_list_add($completion, $nickname,1, weechat::WEECHAT_LIST_POS_SORT);
-  }
-
-return weechat::WEECHAT_RC_OK;
-}
-# --------------------------[ mouse and cursor support ]--------------------------------
-sub hook_focus_buddylist{
-    my %info = %{$_[1]};
-    my $bar_item_line = int($info{"_bar_item_line"});
-    undef my $hash;
-    return if ($#buddylist_focus == -1);
-
-    my $flag = 0;
-    # mouse or key pressed on "offline" buddy, do nothing!!!
-    if ( ($info{"_bar_item_name"} eq $prgname) && ($bar_item_line >= 0) && ($bar_item_line <= $#buddylist_focus) ){
-       $hash = $buddylist_focus[$bar_item_line];
-        my $hash_focus = $hash;
-        while ( my ($key,$value) = each %$hash_focus ){
-          if ( $key eq "status" and $value eq "2" ){
-            $flag = 1;
-          }
-        undef $hash if ($flag == 1);
-        }
-    return "" if ($flag == 1);
-    undef $hash if (not defined $hash);
-    return $hash;
-    }elsif( ($info{"_bar_item_name"} eq $prgname) && ($bar_item_line >= 0) && ($bar_item_line <= $#buddylist_focus) && (index($info{"_key"},"button1-gesture-") ne -1 ) ){
-      $hash = $buddylist_focus[$bar_item_line];
-      undef $hash if (not defined $hash);
-      return $hash;
     }
-
+    return weechat::WEECHAT_RC_OK;
 }
-sub buddylist_hsignal_mouse{
-    my ($data, $signal, %hash) = ($_[0], $_[1], %{$_[2]});
 
-      if ( $hash{"_bar_item_name"} eq $hash{"_bar_item_name2"} ){                                 # source and destination is same bar
-          return weechat::WEECHAT_RC_OK if (not defined $hash{"server"} or not defined $hash{"nick"});  # no nick or no server defined!
-          weechat::command("", "/query -server " . $hash{"server"} . " " . $hash{"nick"});        # open an query
-      }elsif ( $hash{"_bar_item_name"} eq $prgname and $hash{"_bar_item_name2"} ne $prgname ){    # drag and drop from buddylist
-          return weechat::WEECHAT_RC_OK if (not defined $hash{"server"} or not defined $hash{"nick"});  # no nick or no server defined!
-          delete $nick_structure{$hash{"server"}}{$hash{"nick"}};
-          delete $nick_structure{$hash{"server"}} if (keys (%{$nick_structure{$hash{"server"}}}) == 0);# delete servername from structure, if last nick from server was deleted
-          buddylist_save();
-      }elsif ( $hash{"_bar_item_name"} ne $prgname and $hash{"_bar_item_name2"} eq $prgname ){    # drag and drop to buddylist
-          if ( $hash{"_chat_line_nick"} ne ""){                                                   # from chat area if ne ""
-            $nick_structure{$hash{"_buffer_localvar_server"}}{$hash{"_chat_line_nick"}}{status} = 2;
-            $nick_structure{$hash{"_buffer_localvar_server"}}{$hash{"_chat_line_nick"}}{bitlbee_service} = "";
-          }elsif ( defined $hash{"nick"} and $hash{"nick"} ne ""){                                # from nicklist!
-            $nick_structure{$hash{"_buffer_localvar_server"}}{$hash{"nick"}}{status} = 2;
-            $nick_structure{$hash{"_buffer_localvar_server"}}{$hash{"nick"}}{bitlbee_service} = "";
-          }
+# ---------------------------------------------------------------------------
+# mouse and cursor
+# ---------------------------------------------------------------------------
+
+sub focus_cb
+{
+    my ($data, $info) = @_;
+    return {} if (($info->{"_bar_item_name"} // "") ne $PRGNAME);
+    my $line = $info->{"_bar_item_line"} // -1;
+    return {} if ($line !~ /^\d+$/);
+    foreach my $entry (@focus)
+    {
+        next if ($entry->{line} != $line);
+        return { "server" => $entry->{server}, "nick" => $entry->{nick},
+                 "status" => $entry->{status} };
+    }
+    return {};
+}
+
+sub mouse_cb
+{
+    my ($data, $signal, $hash) = @_;
+    my $from = $hash->{"_bar_item_name"} // "";
+    my $to = $hash->{"_bar_item_name2"} // "";
+    my $server = $hash->{"server"} // "";
+    my $nick = $hash->{"nick"} // "";
+    if ($from eq $PRGNAME and $to eq $PRGNAME)
+    {
+        # click on a buddy: open a query
+        if ($server ne "" and $nick ne "")
+        {
+            weechat::command("", "/query -server $server $nick");
+        }
+    }
+    elsif ($from eq $PRGNAME)
+    {
+        # drag a buddy out of the bar: remove him
+        if ($server ne "" and $nick ne "" and del_buddy($server, $nick))
+        {
+            monitor_remove($server, $nick);
             buddylist_save();
-      }
-
-weechat::bar_item_update($prgname);
-return weechat::WEECHAT_RC_OK;
+            update_bar_visibility();
+            redraw();
+        }
+    }
+    elsif ($to eq $PRGNAME)
+    {
+        # drop a nick from the chat area or the nicklist on the bar: add him
+        $server = $hash->{"_buffer_localvar_server"} // "";
+        my $new = $hash->{"_chat_line_nick"} // "";
+        $new = $hash->{"nick"} // "" if ($new eq "");
+        if ($server ne "" and valid_nick($new) and add_buddy($server, $new))
+        {
+            monitor_add($server, $new);
+            buddylist_save();
+            update_bar_visibility();
+            redraw();
+        }
+    }
+    return weechat::WEECHAT_RC_OK;
 }
 
-sub buddylist_hsignal_cursor{
-    my ($data, $signal, %hash) = ($_[0], $_[1], %{$_[2]});
-
-    # no server?
-    return weechat::WEECHAT_RC_OK if (not defined $hash{"server"});
-
-    # check which key was pressed and do some magic!
-    if ( $hash{"_key"} eq "q" ){
-        weechat::command("", "/query -server " . $hash{"server"} . " " . $hash{"nick"});
-    }elsif ( $hash{"_key"} eq "w" ){
-        weechat::command(weechat::buffer_search("==","irc.server.".$hash{"server"}), "/whois " . $hash{"nick"});
+sub cursor_cb
+{
+    my ($data, $signal, $hash) = @_;
+    my $server = $hash->{"server"} // "";
+    my $nick = $hash->{"nick"} // "";
+    if ($server ne "" and $nick ne "")
+    {
+        my $key = $hash->{"_key"} // "";
+        if ($key eq "q")
+        {
+            weechat::command("", "/query -server $server $nick");
+        }
+        elsif ($key eq "w")
+        {
+            my $buffer = weechat::buffer_search("irc", "server.$server");
+            weechat::command($buffer, "/whois $nick");
+        }
     }
-    # STOP cursor mode
     weechat::command("", "/cursor stop");
     return weechat::WEECHAT_RC_OK;
+}
+
+# ---------------------------------------------------------------------------
+# init and shutdown
+# ---------------------------------------------------------------------------
+
+sub shutdown_cb
+{
+    monitor_remove($_, keys %{$monitored{$_}}) foreach (keys %monitored);
+    my $bar = weechat::bar_search($PRGNAME);
+    weechat::bar_set($bar, "hidden", "on") if ($bar ne "");
+    weechat::key_unbind("mouse", $_) foreach (keys %MOUSE_KEYS);
+    weechat::key_unbind("cursor", $_) foreach (keys %CURSOR_KEYS);
+    return weechat::WEECHAT_RC_OK;
+}
+
+my $HELP = <<"END_HELP";
+ add: add nicks to the buddylist (on the server of the current buffer, or on
+      the server given with -server)
+ del: remove nicks from the buddylist
+list: display all buddies with their status (and the channels from the last
+      /whois)
+Without arguments, this help is displayed.
+
+The buddylist is saved in the file of option "buddylist" (one line per
+buddy: server.nick).
+
+Status of the buddies:
+  - MONITOR (IRCv3, option "use.monitor"): the server tells at once when a
+    buddy comes online or goes offline (/notify of WeeChat is not affected)
+  - away-notify (IRCv3): away/back of buddies in your channels at once
+  - /whois: one buddy every "check.buddies" seconds (with MONITOR only
+    online buddies, for the away status of buddies in none of your channels)
+  - joins, quits and nick changes, and the nicklists of your channels
+  With option "use.redirection" off, there is no /whois: then the away
+  status comes from the away check of WeeChat
+  (option irc.server_default.away_check).
+
+Display:
+  nick in color of option color.online, color.away or color.offline;
+  online, but in none of your channels: color of option buddy.on.server.color
+  behind the nick: numbers of the buffers where the buddy is ("Q:" = query,
+  options show.query and color.number)
+  all options: /fset $PRGNAME
+
+Mouse:
+  click on a buddy: open a query
+  drag a nick from the nicklist on the bar: add him
+  drag a line from the chat area on the bar: add the nick who wrote it
+  drag a buddy from the bar to another area: remove him
+Cursor mode (/cursor), on a buddy:
+  q: open a query
+  w: /whois
+
+Examples:
+  add buddies on the server of the current buffer:
+    /$PRGNAME add nils_2 FlashCode
+  add a buddy on another server:
+    /$PRGNAME add -server libera nils_2
+  remove a buddy:
+    /$PRGNAME del nils_2
+  display the bar at the top:
+    /set weechat.bar.$PRGNAME.position top
+  use the item in the status bar instead of an own bar:
+    /set plugins.var.perl.$PRGNAME.hide.bar always
+    /eval /set weechat.bar.status.items "\${weechat.bar.status.items},$PRGNAME"
+END_HELP
+
+if (weechat::register($PRGNAME, "Nils Görs <weechatter\@arcor.de>", $VERSION, "GPL3",
+                      $DESCRIPTION, "shutdown_cb", ""))
+{
+    my $weechat_version = weechat::info_get("version_number", "") || 0;
+    if ($weechat_version < 0x02090000)
+    {
+        print_error("WeeChat >= 2.9 is required");
+        weechat::command("", "/wait 1ms /perl unload $PRGNAME");
+    }
+    else
+    {
+        init_options();
+        buddylist_read();
+        weechat::bar_item_new($PRGNAME, "build_buddylist_cb", "");
+        create_bar();
+
+        weechat::hook_command($PRGNAME, $DESCRIPTION,
+                              "add|del [-server <server>] <nick> [<nick>...] || list",
+                              $HELP,
+                              "add -server %(irc_servers) %(nicks)|%*"
+                              . " || add %(nicks)|%*"
+                              . " || del -server %(irc_servers) %(perl_buddylist)|%*"
+                              . " || del %(perl_buddylist)|%*"
+                              . " || list",
+                              "command_cb", "");
+        weechat::hook_completion("perl_buddylist", "buddies of the current server",
+                                 "completion_cb", "");
+
+        weechat::hook_signal("*,irc_in2_join", "irc_join_cb", "");
+        weechat::hook_signal("*,irc_in2_part", "irc_part_cb", "");
+        weechat::hook_signal("*,irc_in2_kick", "irc_part_cb", "");
+        weechat::hook_signal("*,irc_in2_quit", "irc_quit_cb", "");
+        weechat::hook_signal("*,irc_in2_nick", "irc_nick_cb", "");
+        weechat::hook_signal("*,irc_in2_352", "irc_352_cb", "");
+        weechat::hook_signal("*,irc_in2_away", "irc_away_cb", "");
+        weechat::hook_signal("nicklist_nick_added", "nicklist_cb", "");
+        weechat::hook_signal("nicklist_nick_removed", "nicklist_cb", "");
+        weechat::hook_signal("nicklist_nick_changed", "nicklist_cb", "");
+        weechat::hook_signal("irc_server_connected", "server_connected_cb", "");
+        weechat::hook_signal("irc_server_disconnected", "server_disconnected_cb", "");
+        foreach my $signal ("buffer_opened", "buffer_closed", "buffer_moved", "buffer_merged",
+                            "buffer_unmerged", "buffer_renamed")
+        {
+            weechat::hook_signal($signal, "buffer_changed_cb", "");
+        }
+        weechat::hook_signal("upgrade_ended", "upgrade_ended_cb", "");
+        weechat::hook_config("plugins.var.perl.$PRGNAME.*", "config_cb", "");
+
+        weechat::hook_focus($PRGNAME, "focus_cb", "");
+        weechat::hook_hsignal("buddylist_mouse", "mouse_cb", "");
+        weechat::hook_hsignal("buddylist_cursor", "cursor_cb", "");
+        weechat::key_bind("mouse", \%MOUSE_KEYS);
+        weechat::key_bind("cursor", \%CURSOR_KEYS);
+
+        weechat::hook_modifier("irc_in2_730", "monitor_modifier_cb", "");
+        weechat::hook_modifier("irc_in2_731", "monitor_modifier_cb", "");
+        weechat::hook_modifier("irc_in2_734", "monitor_full_modifier_cb", "");
+        weechat::hook_modifier("irc_in2_$_", "late_whois_modifier_cb", "") foreach (@WHOIS_NUMERICS);
+        weechat::hook_config("irc.server.*.notify", "notify_option_cb", "");
+        # MONITOR now, and again every 10 minutes (the list can also be cleared
+        # in other ways, for example by /reload of irc.conf)
+        weechat::hook_timer(1000, 0, 1, "monitor_timer_cb", "");
+        weechat::hook_timer(600 * 1000, 0, 0, "monitor_timer_cb", "");
+
+        setup_whois();
+        update_bar_visibility();
+    }
 }
