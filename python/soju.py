@@ -6,7 +6,7 @@
 import weechat
 import datetime
 
-weechat.register("soju", "soju", "0.5.2", "AGPL3", "soju bouncer integration", "", "")
+weechat.register("soju", "soju", "0.5.3", "AGPL3", "soju bouncer integration", "", "")
 
 BOUNCER_CAP = "soju.im/bouncer-networks"
 
@@ -106,16 +106,13 @@ def handle_bouncer_msg(data, signal, signal_data):
         addr,
     ]
 
-    if weechat_version >= 0x04000000:
-        if weechat.config_boolean(weechat.config_get("irc.server." + server_name + ".tls")):
-            add_server.append("-tls")
-        else:
-            add_server.append("-notls")
+    tls_opt = "tls" if weechat_version >= 0x04000000 else "ssl"
+    if server_boolean(server_name, tls_opt):
+        add_server.append("-" + tls_opt)
     else:
-        if weechat.config_boolean(weechat.config_get("irc.server." + server_name + ".ssl")):
-            add_server.append("-ssl")
-        else:
-            add_server.append("-nossl")
+        add_server.append("-no" + tls_opt)
+    if not server_boolean(server_name, tls_opt + "_verify"):
+        add_server.append("-" + tls_opt + "_verify=off")
 
     # User name settings need to be adapted for new networks
     for k in ["username", "sasl_username"]:
@@ -135,6 +132,17 @@ def handle_bouncer_msg(data, signal, signal_data):
     weechat.command(weechat.buffer_search("core", "weechat"), "/connect " + net_name)
 
     return weechat.WEECHAT_RC_OK_EAT
+
+def server_boolean(server_name, option):
+    # Server options are null until set and then inherit from
+    # irc.server_default (e.g. tls is on by default since WeeChat 4.0);
+    # config_boolean() returns false for a null option
+    opt = weechat.config_get("irc.server." + server_name + "." + option)
+    if weechat_version >= 0x04030000:
+        return weechat.config_boolean_inherited(opt)
+    if weechat.config_option_is_null(opt):
+        opt = weechat.config_get("irc.server_default." + option)
+    return weechat.config_boolean(opt)
 
 def handle_cap_sync_req(data, modifier, modifier_data, requested):
     supported = modifier_data.split(",")[1].split(" ")
