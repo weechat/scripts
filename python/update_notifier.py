@@ -1,25 +1,28 @@
-# -*- coding: utf-8 -*-
+# SPDX-FileCopyrightText: 2010 David Rubin <drubin@smartcube.co.za>
+# SPDX-FileCopyrightText: 2017-2023 Sébastien Helleu <flashcode@flashtux.org>
+# SPDX-FileCopyrightText: 2026 Nils Görs <weechatter@arcor.de>
 #
-# Copyright (c) 2010 by drubin <drubin at smartcube.co.za>
-# Copyright (c) 2017 Sébastien Helleu <flashcode at flashtux.org>
-# Copyright (c) 2026 Nils Görs <nils_2@#weechat.libera>
-#
-# This program is free software; you can redistribute it and/or modify
-# it under the terms of the GNU General Public License as published by
-# the Free Software Foundation; either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU General Public License
-# along with this program.  If not, see <http://www.gnu.org/licenses/>.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 # Allows you to visually see if there are updates to your WeeChat system.
 
 # Versions:
+# 0.9 nils_2    - fix empty bar item (broken in version 0.8)
+#               - fix update of bar item, it always displayed the previous text
+#               - display text of option "update_text_stable" (instead of
+#                 "update_text") if a new stable version is available
+#               - do not display a stable version which is already running
+#               - option "uses_devel": compare version and commit with current
+#                 devel version, instead of the next stable version
+#               - options with a text are evaluated (example: ${color:blue})
+#               - new option "update_with_countdown"
+#               - allow on/off for options (true/false is still supported)
+#               - run "git pull" even if option "uses_devel" is enabled
+#               - command /upgrade_check displays the result
+#               - run "git pull" in background, do not use a shell
+#               - do not download infos again if an option is changed
+#               - use hook_url with WeeChat >= 4.1.0
+#               - add description of options, add SPDX copyright and license tags
 # 0.8 nils_2    - fix errors, validate downloads and cache robustly, handle missing information safely
 # 0.7 flashcode - fix error when next release is scheduled today
 # 0.6 flashcode - add compatibility with WeeChat >= 3.2 (XDG directories)
@@ -43,17 +46,14 @@
 # 0.1 drubin   - First release.
 #              - Basic functionality with url getting and compairing version.
 
-SCRIPT_NAME = "update_notifier"
-SCRIPT_AUTHOR = "drubin <drubin at smartcube.co.za>"
-SCRIPT_VERSION = "0.8"
-SCRIPT_LICENSE = "GPL3"
-SCRIPT_DESC = "Notifiers users of updates to weechat."
+"""Notify users of updates to WeeChat."""
 
-import_ok = True
+import datetime
 import os
 import re
-import shlex
-from time import *
+import subprocess
+
+import_ok = True
 try:
     import weechat
 except ImportError:
@@ -61,20 +61,67 @@ except ImportError:
     print("Get WeeChat now at: https://weechat.org/")
     import_ok = False
 
+SCRIPT_NAME = "update_notifier"
+SCRIPT_AUTHOR = "drubin <drubin at smartcube.co.za>"
+SCRIPT_VERSION = "0.9"
+SCRIPT_LICENSE = "GPL-3.0-or-later"
+SCRIPT_DESC = "Notify users of updates to WeeChat"
 
-# script options
+# script options: default value, description
 settings = {
-    "uses_git": "false",
-    "uses_devel": "false",
-    "git_pull": "false",
-    "git_compile_location": "",
-    "update_text": "New devel version available",
-    "update_text_stable": "New stable version %s available",
-    "start_counting": "30",
-    "start_countdown": "10",
-    "next_stable_text": "%d day(s) left to version %s",
-    "color_default": "default",
-    "color_countdown": "red",
+    "uses_git": (
+        "off",
+        "check for new commits, needs option git_compile_location (on/off)",
+    ),
+    "uses_devel": (
+        "off",
+        "check for new devel version; if a devel version built from git is "
+        "running, check for new commits (on/off)",
+    ),
+    "git_pull": (
+        "off",
+        "run \"git pull\" if new commits are available, needs options "
+        "uses_git and git_compile_location (on/off)",
+    ),
+    "git_compile_location": (
+        "",
+        "path to your local git repository of WeeChat",
+    ),
+    "update_text": (
+        "New devel version available",
+        "text displayed if a new devel version or new commits are available "
+        "(note: content is evaluated, see /help eval)",
+    ),
+    "update_text_stable": (
+        "New stable version %s available",
+        "text displayed if a new stable version is available (%s = version; "
+        "note: content is evaluated, see /help eval)",
+    ),
+    "start_counting": (
+        "30",
+        "display countdown to next stable version, if it is released in this "
+        "number of days (empty = no countdown)",
+    ),
+    "start_countdown": (
+        "10",
+        "use color_countdown, if next stable version is released in this "
+        "number of days",
+    ),
+    "next_stable_text": (
+        "%d day(s) left to version %s",
+        "text of countdown (%d = days, %s = version; "
+        "note: content is evaluated, see /help eval)",
+    ),
+    "update_with_countdown": (
+        "off",
+        "display countdown after update_text too, if a new devel version or "
+        "new commits are available (on/off)",
+    ),
+    "color_default": (
+        "default",
+        "color for days in countdown (default = same color as text)",
+    ),
+    "color_countdown": ("red", "color for days in last days of countdown"),
 }
 
 # Not a config because it should not change ever
@@ -82,29 +129,49 @@ URL_INFOS = "https://weechat.org/dev/info/all/"
 INFOS_FILENAME = "infos.txt"
 BAR_ITEM_NAME = "updnotf"
 
-next_stable_text = ""
-
 # How long to wait for download
 TIMEOUT_DOWNLOAD = 60 * 1000
 
+# Text of bar item
+item_text = ""
+
+
+def print_message(message, buffer="", prefix=""):
+    """Display a message on a buffer (default is core buffer)."""
+    if prefix:
+        prefix = weechat.prefix(prefix)
+    weechat.prnt(buffer, "%s%s: %s" % (prefix, SCRIPT_NAME, message))
+
+
+def eval_text(text):
+    """Evaluate a text, for example "${color:blue}text"."""
+    return weechat.string_eval_expression(text, {}, {}, {})
+
+
+def option_bool(option):
+    """Return True if an option is enabled ("on", "true", "yes", "1")."""
+    return bool(weechat.config_string_to_boolean(
+        weechat.config_get_plugin(option).lower()))
+
+
+def option_int(option):
+    """Return value of an option as integer, or None if it's not valid."""
+    try:
+        return int(weechat.config_get_plugin(option))
+    except ValueError:
+        return None
+
 
 def un_cache_dir():
+    """Return the cache directory of script, create it if needed."""
     options = {
-        'directory': 'cache',
+        "directory": "cache",
     }
-    filename = weechat.string_eval_path_home('%%h/%s' % SCRIPT_NAME,
-                                             {}, {}, options)
-    if not os.path.isdir(filename):
-        os.makedirs(filename, mode=0o700)
-    return filename
-
-
-def get_version(as_number=False):
-    """Gets the version number of weechat, both number and string."""
-    if as_number:
-        return weechat.info_get("version_number", "") or "0"
-    else:
-        return weechat.info_get("version", "") or "unknown"
+    path = weechat.string_eval_path_home("%%h/%s" % SCRIPT_NAME,
+                                         {}, {}, options)
+    if not os.path.isdir(path):
+        os.makedirs(path, mode=0o700)
+    return path
 
 
 def get_filename_infos():
@@ -112,245 +179,312 @@ def get_filename_infos():
     return os.path.join(un_cache_dir(), INFOS_FILENAME)
 
 
-def get_cur_git_version():
-    path = weechat.config_get_plugin("git_compile_location")
-    if path == "":
-        return None
-
-    f = os.popen("cd %s && git rev-parse HEAD" % shlex.quote(path))
-    stuff = f.readline()
-    f.close()
-    return stuff.strip()
-
-
-def do_git_pull():
-    if (weechat.config_get_plugin("git_pull") == "false"):
-        return
-    path = weechat.config_get_plugin("git_compile_location")
-    if path != "":
-        f = os.popen("cd %s && git pull 2>&1" % shlex.quote(path))
-        stuff = f.readline()
-        weechat.prnt("", weechat.prefix("action") +
-                     weechat.color(weechat.config_color(
-                         weechat.config_get("weechat.color.chat_nick_self"))) +
-                     SCRIPT_NAME + ":")
-        weechat.prnt("", stuff)
-        f.close()
-
-
-def validate_infos_file():
-    """Validate that the downloaded infos file contains required values."""
-    filename = get_filename_infos()
-
-    if not os.path.isfile(filename):
-        return False, "infos.txt was not downloaded"
-
+def read_infos():
+    """Return a dictionary with content of infos file."""
+    infos = {}
     try:
-        with open(filename, "r", encoding="utf-8") as f:
-            content = f.read()
-    except (OSError, IOError, UnicodeError) as exc:
-        return False, "cannot read infos.txt: %s" % exc
-
-    required = ("stable", "stable_number", "next_stable_date")
-    missing = []
-
-    for key in required:
-        pattern = r"(?m)^%s:(.+?)\s*$" % re.escape(key)
-        match = re.search(pattern, content)
-        if not match or not match.group(1).strip():
-            missing.append(key)
-
-    if missing:
-        return False, "missing info: %s" % ", ".join(missing)
-
-    return True, ""
+        with open(get_filename_infos(), "r", encoding="utf-8") as infos_file:
+            for line in infos_file:
+                key, sep, value = line.strip().partition(":")
+                if sep and value.strip():
+                    infos[key] = value.strip()
+    except (OSError, UnicodeError):
+        pass
+    return infos
 
 
-def get_info_ver(info):
-    """Return an info value from the cached infos file, or None if missing."""
+def is_newer(number):
+    """Return True if the version number is greater than the running one."""
     try:
-        with open(get_filename_infos(), "r") as f:
-            for line in f:
-                items = line.strip().split(":", 1)
-                if len(items) == 2 and items[0] == info:
-                    value = items[1].strip()
-                    return value if value else None
-    except (OSError, IOError):
+        return int(number) > int(weechat.info_get("version_number", "") or 0)
+    except (TypeError, ValueError):
+        return False
+
+
+def version_to_number(version):
+    """Convert a version to number (example: "5.0.0-dev" => 0x05000000)."""
+    match = re.match(r"(\d+)\.(\d+)(?:\.(\d+))?", version)
+    if not match:
+        return 0
+    major, minor, patch = [int(value or 0) for value in match.groups()]
+    return (major << 24) | (minor << 16) | (patch << 8)
+
+
+def get_running_commit():
+    """Return commit of running version, if it was built from git."""
+    match = re.search(r"-g([0-9a-f]+)$", weechat.info_get("version_git", ""))
+    return match.group(1) if match else ""
+
+
+def is_new_devel(infos):
+    """Return True if a devel version newer than the running one exists."""
+    if is_newer(version_to_number(infos.get("devel", ""))):
+        return True
+    # a devel version has the same number until it is released: compare commit,
+    # which is only known if WeeChat was built from git (5.0.0-dev-12-gabcdef0)
+    running = get_running_commit()
+    commit = infos.get("git", "")
+    return bool(running and commit and not commit.startswith(running))
+
+
+def get_days_left(infos):
+    """Return days left to next stable version, or None if it's unknown."""
+    match = re.match(r"(\d+)-(\d+)-(\d+)$", infos.get("next_stable_date", ""))
+    if not match:
         return None
-    return None
+    try:
+        date = datetime.date(*[int(value) for value in match.groups()])
+    except ValueError:
+        return None
+    return (date - datetime.date.today()).days
 
 
-def un_download_cb(filename, command, rc, stdout, stderr):
-    """Callback on download of URL."""
-
-    if rc != 0:
-        weechat.prnt(
-            "",
-            weechat.prefix("error") +
-            "%s: download failed (return code %s)" % (SCRIPT_NAME, rc)
-        )
-        return weechat.WEECHAT_RC_OK
-
-    valid, error = validate_infos_file()
-    if not valid:
-        weechat.prnt(
-            "",
-            weechat.prefix("error") +
-            "%s: invalid WeeChat info cache: %s" % (SCRIPT_NAME, error)
-        )
-        return weechat.WEECHAT_RC_OK
-
-    weechat.bar_item_update(BAR_ITEM_NAME)
-
-    version = get_version()
-    version_num = get_version(as_number=True)
-    compare_version = ""
-    compare_version_num = ""
-    update_avaliable = False
-
-    # check for stable version first
-    start_counting = weechat.config_get_plugin("start_counting")
-    if start_counting != "":
-        next_stable_date = get_info_ver("next_stable_date")
-
-        # some WeeChat info endpoints may omit next_stable_date.
-        # in that case there is no countdown to display.
-        if next_stable_date:
-            try:
-                lt = localtime()
-                year, month, day = lt[0:3]  # today
-                date_parts = next_stable_date.split("-")
-                if len(date_parts) != 3:
-                    raise ValueError("invalid next_stable_date")
-
-                next_stable_date = (
-                    int(date_parts[0]), int(date_parts[1]), int(date_parts[2]),
-                    0, 0, 0, 0, 0, 0
-                )
-                next_stable_date = mktime(next_stable_date)
-                today = (year, month, day, 0, 0, 0, 0, 0, 0)
-                today = mktime(today)
-
-                # calculate days till next_stable_date
-                diff_day = (next_stable_date - today) // 60 // 60 // 24
-                diff_day = "%1i" % (diff_day)
-            except (ValueError, TypeError, OverflowError):
-                diff_day = None
-        else:
-            diff_day = None
-
-        # diff_day = 0  # test to pop up new stable text
-        if diff_day is not None and (int(diff_day) > 0) and (
-                int(diff_day) <= int(start_counting)):
-            used_color = weechat.config_get_plugin("color_default")
-            # TEN and counting....
-            if (int(diff_day) <=
-                    int(weechat.config_get_plugin("start_countdown"))):
-                used_color = weechat.config_get_plugin("color_countdown")
-
-            next_stable_text = weechat.config_get_plugin("next_stable_text")
-            next_stable = get_info_ver("next_stable")
-            if next_stable_text == "":
-                next_stable_text = ("days left:" + weechat.color(used_color) +
-                                    "%d" + weechat.color("reset") +
-                                    " to stable: %s") % (
-                                        int(diff_day), next_stable)
-            else:
-                next_stable_text = next_stable_text.replace(
-                    "%d", weechat.color(used_color) + "%d" +
-                    weechat.color("reset"))
-                if next_stable_text.find("%s") >= 1:  # check for %s
-                    next_stable_text = next_stable_text % (
-                        int(diff_day), next_stable)
-                else:
-                    next_stable_text = next_stable_text % int(diff_day)
-                update_avaliable = False
-        elif diff_day is not None and int(diff_day) <= 0:
-            # Today a new stable version is available.
-            stable_number = get_info_ver("stable")
-            if stable_number is not None:
-                next_stable_text = weechat.config_get_plugin(
-                    "update_text_stable"
-                )
-                if next_stable_text.find("%s") >= 1:  # %s in string?
-                    next_stable_text = next_stable_text % stable_number
-            return weechat.WEECHAT_RC_OK
-
-    if weechat.config_get_plugin("uses_devel") == "true":
-        compare_version_num = get_info_ver("next_stable_number")
-        compare_version = get_info_ver("next_stable")
-        if compare_version_num is not None:
-            try:
-                update_avaliable = int(compare_version_num) > int(version_num)
-            except (ValueError, TypeError):
-                update_avaliable = False
-    elif weechat.config_get_plugin("uses_git") == "true":
-        git_cur = get_cur_git_version()
-        if git_cur is not None:  # path to git dir exists?
-            git_ver = get_info_ver("git")  # yes
-            compare_version = git_cur
-            update_avaliable = git_cur != git_ver
-            if update_avaliable:
-                do_git_pull()  # call git pull
-        else:
-            update_avaliable = False
+def get_countdown_text(infos):
+    """Return text with days left to next stable version."""
+    start_counting = option_int("start_counting")
+    days = get_days_left(infos)
+    if start_counting is None or days is None:
+        return ""
+    if not 0 < days <= start_counting:
+        return ""
+    start_countdown = option_int("start_countdown")
+    if start_countdown is not None and days <= start_countdown:
+        color = weechat.config_get_plugin("color_countdown")
     else:
-        compare_version_num = get_info_ver("stable_number")
-        compare_version = get_info_ver("stable")
-        if compare_version_num is not None:
-            try:
-                update_avaliable = int(compare_version_num) > int(version_num)
-            except (ValueError, TypeError):
-                update_avaliable = False
+        color = weechat.config_get_plugin("color_default")
+    text = (weechat.config_get_plugin("next_stable_text")
+            or settings["next_stable_text"][0])
+    if color not in ("", "default"):
+        # use color of text again after the days
+        text_colors = "".join(re.findall(r"\$\{color:[^{}]+\}",
+                                         text.partition("%d")[0]))
+        text = text.replace("%d", "${color:%s}%%d${color:reset}%s" % (
+            color, text_colors))
+    # infos are added after evaluation: content from server is not evaluated
+    return eval_text(text).replace("%d", str(days)).replace(
+        "%s", infos.get("next_stable", "?"))
 
-    if update_avaliable:
-        next_stable_text = weechat.config_get_plugin("update_text")
 
+def get_git_version(path):
+    """Return the current commit of local git repository."""
+    try:
+        return subprocess.check_output(
+            ["git", "-C", path, "rev-parse", "HEAD"],
+            stderr=subprocess.DEVNULL, timeout=5).decode("utf-8").strip()
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return ""
+
+
+def un_git_pull_cb(data, command, return_code, out, err):
+    """Callback for "git pull"."""
+    if return_code == weechat.WEECHAT_HOOK_PROCESS_RUNNING:
+        return weechat.WEECHAT_RC_OK
+    if return_code != 0:
+        print_message("git pull failed: %s" % (err.strip() or return_code),
+                      prefix="error")
+        return weechat.WEECHAT_RC_OK
+    print_message(out.strip(), prefix="action")
+    un_update_item()
     return weechat.WEECHAT_RC_OK
 
 
-def un_update_cache():
-    """Callback for building update item."""
-    weechat.hook_process_hashtable("url:%s" % URL_INFOS,
-                                   {"file_out": get_filename_infos()},
-                                   TIMEOUT_DOWNLOAD,
-                                   "un_download_cb", "")
+def do_git_pull(path):
+    """Update local git repository, in background."""
+    weechat.hook_process_hashtable(
+        "git",
+        {"arg1": "-C", "arg2": path, "arg3": "pull"},
+        5 * 60 * 1000,
+        "un_git_pull_cb", "")
+
+
+def get_git_path():
+    """Return path to local git repository."""
+    return os.path.expanduser(
+        weechat.config_get_plugin("git_compile_location"))
+
+
+def is_devel_mode():
+    """Return True if devel version or git commits are checked."""
+    return option_bool("uses_devel") or option_bool("uses_git")
+
+
+def check_git(infos):
+    """Check if new commits for local git repository are available.
+
+    Return a tuple: True/False and reason, if it was not possible to check.
+    """
+    path = get_git_path()
+    if not path:
+        return False, "option git_compile_location is not set"
+    commit = get_git_version(path)
+    if not commit:
+        return False, "no commit found in git repository \"%s\"" % path
+    return commit != infos.get("git", commit), ""
+
+
+def check_update(infos):
+    """Check if a new version is available.
+
+    Return a tuple: text (empty = no new version) and reason, if it was not
+    possible to check for a new version.
+    """
+    if option_bool("uses_devel"):
+        if is_new_devel(infos):
+            return eval_text(weechat.config_get_plugin("update_text")), ""
+        if (weechat.info_get("version", "").endswith("-dev")
+                and not get_running_commit()):
+            return "", "commit of running devel version is unknown"
+        return "", ""
+    if option_bool("uses_git"):
+        new_commits, reason = check_git(infos)
+        if new_commits:
+            return eval_text(weechat.config_get_plugin("update_text")), ""
+        return "", reason
+    if is_newer(infos.get("stable_number")):
+        text = eval_text(weechat.config_get_plugin("update_text_stable"))
+        return text.replace("%s", infos.get("stable", "?")), ""
+    return "", ""
+
+
+def un_update_item():
+    """Build text of bar item with infos in cache, return check_update()."""
+    global item_text
+    infos = read_infos()
+    text, reason = check_update(infos)
+    countdown = get_countdown_text(infos)
+    if (text and countdown and is_devel_mode()
+            and option_bool("update_with_countdown")):
+        item_text = "%s%s, %s" % (text, weechat.color("reset"), countdown)
+    else:
+        item_text = text or countdown
+    weechat.bar_item_update(BAR_ITEM_NAME)
+    return text, reason
+
+
+def print_result(buffer, text, reason):
+    """Display result of command /upgrade_check."""
+    version = weechat.info_get("version", "")
+    if reason:
+        print_message("unable to check for a new version: %s" % reason,
+                      buffer, "error")
+    elif text:
+        print_message("%s%s (running version: %s)" % (
+            text, weechat.color("reset"), version), buffer)
+    elif option_bool("uses_git") and not option_bool("uses_devel"):
+        print_message("git repository is up to date (running version: %s)" % (
+            version), buffer)
+    else:
+        print_message("WeeChat %s is up to date" % version, buffer)
+    infos = read_infos()
+    days = get_days_left(infos)
+    if days is not None and days > 0:
+        print_message("next stable version: %s, %s (%d day%s left)" % (
+            infos.get("next_stable", "?"), infos["next_stable_date"],
+            days, "" if days == 1 else "s"), buffer)
+
+
+def download_finished(buffer_name, error):
+    """Check the downloaded file and update bar item.
+
+    buffer_name is the full name of the buffer where the command /upgrade_check
+    was used (empty = automatic check, only errors are displayed).
+    """
+    # buffer could be closed in the meantime: use core buffer
+    buffer = weechat.buffer_search("==", buffer_name) if buffer_name else ""
+    if error:
+        print_message("download failed: %s" % error, buffer, "error")
+        return
+    infos = read_infos()
+    missing = [key for key in ("stable", "stable_number") if key not in infos]
+    if missing:
+        print_message("invalid infos from %s (missing: %s)" % (
+            URL_INFOS, ", ".join(missing)), buffer, "error")
+        return
+    text, reason = un_update_item()
+    if buffer_name:
+        print_result(buffer, text, reason)
+    if (option_bool("uses_git") and option_bool("git_pull")
+            and check_git(infos)[0]):
+        do_git_pull(get_git_path())
+
+
+def un_url_cb(data, url, options, output):
+    """Callback on download of URL (WeeChat >= 4.1.0)."""
+    error = output.get("error", "")
+    if not error and output.get("response_code", "200") != "200":
+        error = "HTTP code %s" % output["response_code"]
+    download_finished(data, error)
+    return weechat.WEECHAT_RC_OK
+
+
+def un_process_cb(data, command, return_code, out, err):
+    """Callback on download of URL (WeeChat < 4.1.0)."""
+    if return_code == weechat.WEECHAT_HOOK_PROCESS_RUNNING:
+        return weechat.WEECHAT_RC_OK
+    download_finished(
+        data, "return code %s" % return_code if return_code else "")
+    return weechat.WEECHAT_RC_OK
+
+
+def un_update_cache(buffer_name=""):
+    """Download infos."""
+    options = {"file_out": get_filename_infos()}
+    if int(weechat.info_get("version_number", "") or 0) >= 0x04010000:
+        weechat.hook_url(URL_INFOS, options, TIMEOUT_DOWNLOAD,
+                         "un_url_cb", buffer_name)
+    else:
+        weechat.hook_process_hashtable("url:%s" % URL_INFOS, options,
+                                       TIMEOUT_DOWNLOAD,
+                                       "un_process_cb", buffer_name)
 
 
 def un_day_changed(data, signal, signal_data):
+    """Callback for signal "day_changed"."""
     un_update_cache()
     return weechat.WEECHAT_RC_OK
 
 
 def un_config_changed(data, option, value):
-    un_update_cache()
+    """Callback for changes of options."""
+    un_update_item()
     return weechat.WEECHAT_RC_OK
 
 
-def up_item_cb(data, buffer, args):
-    return next_stable_text
+def up_item_cb(data, item, window):
+    """Callback for bar item."""
+    return item_text
 
 
 def un_cmd(data, buffer, args):
-    un_update_cache()
+    """Callback for command /upgrade_check."""
+    un_update_cache(weechat.buffer_get_string(buffer, "full_name"))
     return weechat.WEECHAT_RC_OK
 
 
-if __name__ == '__main__' and import_ok and \
-       weechat.register(SCRIPT_NAME, SCRIPT_AUTHOR, SCRIPT_VERSION,
-                        SCRIPT_LICENSE, SCRIPT_DESC, "", ""):
-    for option, default_value in settings.items():
+def main():
+    """Main function."""
+    if not weechat.register(SCRIPT_NAME, SCRIPT_AUTHOR, SCRIPT_VERSION,
+                            SCRIPT_LICENSE, SCRIPT_DESC, "", ""):
+        return
+    for option, (default_value, description) in settings.items():
         if not weechat.config_is_set_plugin(option):
             weechat.config_set_plugin(option, default_value)
+        weechat.config_set_desc_plugin(option, "%s (default: \"%s\")" % (
+            description, default_value))
 
-    weechat.hook_command("upgrade_check", "Checks for upgrades", "",
+    weechat.hook_command("upgrade_check",
+                         "Check for a new version and display the result", "",
                          "The bar item is called \"%s\"." % BAR_ITEM_NAME,
                          "", "un_cmd", "")
 
-    weechat.bar_item_new(BAR_ITEM_NAME, 'up_item_cb', '')
+    weechat.bar_item_new(BAR_ITEM_NAME, "up_item_cb", "")
     weechat.hook_signal("day_changed", "un_day_changed", "")
     weechat.hook_config("plugins.var.python." + SCRIPT_NAME + ".*",
                         "un_config_changed", "")
 
     # Update the cache when it starts up.
     un_update_cache()
+
+
+if __name__ == "__main__" and import_ok:
+    main()
