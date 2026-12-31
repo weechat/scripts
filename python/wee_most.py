@@ -1,822 +1,3145 @@
-# Copyright (c) 2022 Damien Tardy-Panis <damien.dev@tardypad.me>
-# Released under the GNU GPLv3 license.
+# SPDX-FileCopyrightText: 2026 Damien Tardy-Panis <damien.dev@tardypad.me>
+#
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# This is a compiled file.
+# For the original source, see https://git.sr.ht/~tardypad/wee-most
 # Forked from wee_matter, inspired by wee_slack
 
+from abc import ABC
+from abc import abstractmethod
+from dataclasses import KW_ONLY
+from dataclasses import dataclass
+from dataclasses import field
+from datetime import datetime
+from datetime import timedelta
+from functools import wraps
+from ssl import SSLWantReadError
+from websocket import ABNF
+from websocket import WebSocketConnectionClosedException
+from websocket import WebSocketException
+from websocket import WebSocketTimeoutException
+from websocket import create_connection
 import json
 import os
-import platform
 import re
 import shutil
-import socket
-import subprocess
-import tempfile
+import sys
 import time
+import urllib.parse
 import urllib.request
 import weechat
 
-from collections import namedtuple
-from functools import wraps
-from ssl import SSLWantReadError
-from websocket import (create_connection, WebSocketConnectionClosedException,
-                       WebSocketTimeoutException, ABNF)
 
-class Config:
 
+
+class WeeChatBufferBase:
+    _pointer: str = field(init=False)
+
+    def print(self, message, date=None, tags=None, error=False):
+        if not date:
+            date = 0
+
+        if not tags:
+            tags = []
+
+        if error:
+            message = f"{weechat.prefix('error')}{message}"
+
+        weechat.prnt_date_tags(self._pointer, date, ",".join(tags), message)
+
+    def is_current(self):
+        return self._pointer == weechat.current_buffer()
+
+
+@dataclass
+class WeeChatBuffer(WeeChatBufferBase):
+    name: str
+    props: dict
+    local_props: dict
+    callback_close: WeeChatCallback | None = None
+    callback_input: WeeChatCallback | None = None
+
+    def __post_init__(self):
+        self._pointer = weechat.buffer_new_props(
+            self.name,
+            self.props | {f"localvar_set_{k}": v for k, v in self.local_props.items()},
+            self.callback_input.name if self.callback_input else "",
+            self.callback_input.data_as_string() if self.callback_input else "",
+            self.callback_close.name if self.callback_close else "",
+            self.callback_close.data_as_string() if self.callback_close else "",
+        )
+
+    @property
+    def number(self):
+        return weechat.buffer_get_integer(self._pointer, "number")
+
+    @property
+    def short_name(self):
+        return weechat.buffer_get_string(self._pointer, "short_name")
+
+    @property
+    def full_name(self):
+        return weechat.buffer_get_string(self._pointer, "full_name")
+
+    @property
+    def type(self):
+        return weechat.buffer_get_string(self._pointer, "localvar_type")
+
+    def __setattr__(self, prop, value):
+        if prop in ["hotlist", "notify", "short_name", "title", "unread"]:
+            weechat.buffer_set(self._pointer, prop, value)
+        else:
+            super().__setattr__(prop, value)
+
+    def run_command(self, command):
+        weechat.command(self._pointer, command)
+
+    def merge_with(self, buffer):
+        weechat.buffer_merge(self._pointer, buffer._pointer)
+
+    def unmerge(self):
+        weechat.buffer_unmerge(self._pointer, 0)
+
+    def invalidate(self):
+        self._pointer = None
+
+    def unload(self):
+        if not self._pointer:
+            # make sure not to close the buffer twice from the close callback
+            return
+
+        weechat.buffer_close(self._pointer)
+        self._pointer = None
+
+
+class WeeChatBufferCore(WeeChatBufferBase):
     def __init__(self):
-        self.file = None
-        self.sections = {}
-        self.options = {}
+        self._pointer = weechat.buffer_search_main()
+class WeeChatCallback:
+    STORE: dict
 
-    def get_value(self, section, name):
-        option = self.options.get("{}.{}".format(section, name), None)
-        if not option:
-            return ""
+    DATA_SEPARATOR = "|"
 
-        # weechat_config_option_get_string function is not available for scripting
-        # so we need to store it in the option structure
-        if option["type"] == "boolean":
-            return weechat.config_boolean(option["pointer"])
-        elif option["type"] == "integer":
-            return weechat.config_integer(option["pointer"])
-        elif option["type"] == "string":
-            return weechat.config_string(option["pointer"])
-        elif option["type"] == "color":
-            return weechat.config_color(option["pointer"])
-        elif option["type"] == "list": # custom type
-            value = weechat.config_string(option["pointer"])
-            return list(filter(None, value.split(",")))
+    def __init__(self, func, data=None):
+        self._func = func
+        self.data = [] if not data else data
+
+    @staticmethod
+    def set_store(store):
+        WeeChatCallback.STORE = store
+
+    @property
+    def name(self):
+        # add "id" to make it impossible to use the callback name directly by mistake
+        name = f"{self._func.__name__}-{id(self._func)}"
+        WeeChatCallback.STORE[name] = self._func
+        return name
+
+    def data_as_string(self):
+        return WeeChatCallback.DATA_SEPARATOR.join([str(d) for d in self.data])
+
+    def run(self, *args):
+        return self._func(*args)
+
+    @staticmethod
+    def split_data(data):
+        return data.split(WeeChatCallback.DATA_SEPARATOR)
+
+
+
+
+@dataclass
+class WeeChatConfigFile:
+    name: str
+
+    def __post_init__(self):
+        self._pointer = weechat.config_new(self.name, "", "")
+
+    def load(self):
+        weechat.config_read(self._pointer)
+
+
+@dataclass
+class WeeChatConfigSection:
+    config_file: WeeChatConfigFile
+    name: str
+    callback_read_option: WeeChatCallback | None = None
+
+    def __post_init__(self):
+        self._pointer = weechat.config_new_section(
+            self.config_file._pointer,
+            self.name,
+            0,
+            0,
+            self.callback_read_option.name if self.callback_read_option else "",
+            self.callback_read_option.data_as_string() if self.callback_read_option else "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+        )
+
+
+@dataclass
+class WeeChatConfigOptionBase:
+    name: str
+    type: str
+    _pointer: str = field(init=False)
+    _: KW_ONLY
+    eval_expr: bool = False  # only valid for string type
+
+    def _raw_value(self):
+        match self.type:
+            case "boolean":
+                return weechat.config_boolean_inherited(self._pointer)
+            case "integer":
+                return weechat.config_integer_inherited(self._pointer)
+            case "string":
+                return weechat.config_string_inherited(self._pointer)
+            case "color":
+                return weechat.config_color_inherited(self._pointer)
+            case "enum":
+                return weechat.config_string_inherited(self._pointer)
 
         return ""
 
-    def get_server_value(self, server_id, name):
-        value = self.get_value("server", "{}.{}".format(server_id, name))
-
-        if name == "password":
-            # used for evaluation of ${sec.data.name} for example
+    @property
+    def value(self):
+        value = self._raw_value()
+        if self.eval_expr:
             return weechat.string_eval_expression(value, {}, {}, {})
-
         return value
 
-    def is_server_valid(self, server_id):
-        return "server.{}.url".format(server_id) in self.options
 
-    def read(self):
-        weechat.config_read(self.file)
+@dataclass
+class WeeChatConfigOption(WeeChatConfigOptionBase):
+    section: WeeChatConfigSection
+    description: str
+    default_value: str | None
+    string_values: tuple = ()
+    min_value: int | None = None
+    max_value: int | None = None
+    inherit: str | None = None
+    callback_change: WeeChatCallback | None = None
 
-    def add_server_options(self, server_id):
-        self.options["server.{}.command_2fa".format(server_id)] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["server"], "{}.command_2fa".format(server_id), "string",
-            "Shell command to retrieve the 2FA token of {} server".format(server_id),
-            "", 0, 0, "", "", 0, "", "", "", "", "", ""), "type": "string" }
-        self.options["server.{}.password".format(server_id)] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["server"], "{}.password".format(server_id), "string",
-            "Password for authentication to {} server".format(server_id),
-            "", 0, 0, "", "", 0, "", "", "", "", "", ""), "type": "string" }
-        self.options["server.{}.url".format(server_id)] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["server"], "{}.url".format(server_id), "string",
-            "URL of {} server".format(server_id),
-            "", 0, 0, "", "", 0, "", "", "", "", "", ""), "type": "string" }
-        self.options["server.{}.username".format(server_id)] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["server"], "{}.username".format(server_id), "string",
-            "Username for authentication to {} server".format(server_id),
-            "", 0, 0, "", "", 0, "", "", "", "", "", ""), "type": "string" }
+    def __post_init__(self):
+        change_cb = None
+        if self.callback_change:
+            change_cb = WeeChatCallback(self._change_cb)
 
-    def setup(self):
-        self.file = weechat.config_new("wee_most", "", "")
+            if self.inherit:
+                WeeChatHookConfig(
+                    self.inherit,
+                    callback=WeeChatCallback(self._change_cb, "inherited_config_changed"),
+                )
 
-        # look
-        self.sections["look"] = weechat.config_new_section(self.file, "look", 0, 0, "", "", "", "", "", "", "", "", "", "")
-        self.options["look.bot_suffix"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["look"], "bot_suffix", "string",
-            "The suffix for bot names",
-            "", 0, 0, " [BOT]", " [BOT]", 0, "", "", "", "", "", ""), "type": "string" }
-        self.options["look.buflist_color_away_nick"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["look"], "buflist_color_away_nick", "boolean",
-            "Use nicklist_away color for direct messages channels name in buflist if user is not online",
-            "", 0, 0, "on", "on", 0, "", "", "", "", "", ""), "type": "boolean" }
-        self.options["look.channel_loading_indicator"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["look"], "channel_loading_indicator", "string",
-            "Indicator for channels being loaded with content",
-            "", 0, 0, "…", "…", 0, "", "", "", "", "", ""), "type": "string" }
-        self.options["look.channel_prefix_direct_away"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["look"], "channel_prefix_direct_away", "string",
-            "The prefix of buffer names for direct messages channels if user status is \"away\"",
-            "", 0, 0, "-", "-", 0, "", "", "", "", "", ""), "type": "string" }
-        self.options["look.channel_prefix_direct_dnd"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["look"], "channel_prefix_direct_dnd", "string",
-            "The prefix of buffer names for direct messages channels if user status is \"do not disturb\"",
-            "", 0, 0, "@", "@", 0, "", "", "", "", "", ""), "type": "string" }
-        self.options["look.channel_prefix_direct_offline"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["look"], "channel_prefix_direct_offline", "string",
-            "The prefix of buffer names for direct messages channels if user status is \"offline\"",
-            "", 0, 0, " ", " ", 0, "", "", "", "", "", ""), "type": "string" }
-        self.options["look.channel_prefix_direct_online"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["look"], "channel_prefix_direct_online", "string",
-            "The prefix of buffer names for direct messages channels if user status is \"online\"",
-            "", 0, 0, "+", "+", 0, "", "", "", "", "", ""), "type": "string" }
-        self.options["look.channel_prefix_group"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["look"], "channel_prefix_group", "string",
-            "The prefix of buffer names for group channels",
-            "", 0, 0, "&", "&", 0, "", "", "", "", "", ""), "type": "string" }
-        self.options["look.channel_prefix_private"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["look"], "channel_prefix_private", "string",
-            "The prefix of buffer names for private channels",
-            "", 0, 0, "%", "%", 0, "", "", "", "", "", ""), "type": "string" }
-        self.options["look.channel_prefix_public"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["look"], "channel_prefix_public", "string",
-            "The prefix of buffer names for public channels",
-            "", 0, 0, "#", "#", 0, "", "", "", "", "", ""), "type": "string" }
-        self.options["look.deleted_suffix"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["look"], "deleted_suffix", "string",
-            "The suffix for deleted posts",
-            "", 0, 0, "(deleted)", "(deleted)", 0, "", "", "", "", "", ""), "type": "string" }
-        self.options["look.edited_suffix"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["look"], "edited_suffix", "string",
-            "The suffix for edited posts",
-            "", 0, 0, "(edited)", "(edited)", 0, "", "", "", "", "", ""), "type": "string" }
-        self.options["look.file_downloaded_suffix"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["look"], "file_downloaded_suffix", "string",
-            "The suffix for downloaded files",
-            "", 0, 0, "(downloaded)", "(downloaded)", 0, "", "", "", "", "", ""), "type": "string" }
-        self.options["look.nick_full_name"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["look"], "nick_full_name", "boolean",
-            "Use full name instead of username as nick",
-            "", 0, 0, "off", "off", 0, "", "", "", "", "", ""), "type": "boolean" }
-        self.options["look.reaction_group"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["look"], "reaction_group", "boolean",
-            "Group reactions by emoji",
-            "", 0, 0, "on", "on", 0, "", "", "", "", "", ""), "type": "boolean" }
-        self.options["look.reaction_nick_colorize"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["look"], "reaction_nick_colorize", "boolean",
-            "Colorize the reaction nick with the user color",
-            "", 0, 0, "on", "on", 0, "", "", "", "", "", ""), "type": "boolean" }
-        self.options["look.reaction_nick_show"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["look"], "reaction_nick_show", "boolean",
-            "Display the nick of the user(s) alongside the reaction",
-            "", 0, 0, "off", "off", 0, "", "", "", "", "", ""), "type": "boolean" }
-        self.options["look.thread_prefix_suffix"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["look"], "thread_prefix_suffix", "string",
-            "String displayed after the thread prefix, if empty uses value from weechat.look.prefix_suffix",
-            "", 0, 0, None, None, 1, "", "", "", "", "", ""), "type": "string" }
-        self.options["look.thread_prefix_user_color"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["look"], "thread_prefix_user_color", "boolean",
-            "Use root post user color for the thread prefix",
-            "", 0, 0, "", "", 0, "", "", "", "", "", ""), "type": "boolean" }
-        self.options["look.truncated_suffix"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["look"], "truncated_suffix", "string",
-            "The suffix for truncated edited posts",
-            "", 0, 0, "[...]", "[...]", 0, "", "", "", "", "", ""), "type": "string" }
+        self._pointer = weechat.config_new_option(
+            self.section.config_file._pointer,
+            self.section._pointer,
+            self.name if not self.inherit else f"{self.name} << {self.inherit}",
+            self.type,
+            self.description,
+            "|".join(str(x) for x in self.string_values),
+            self.min_value if self.min_value is not None else -(2**31),
+            self.max_value if self.max_value is not None else 2**31 - 1,
+            self.default_value,
+            self.default_value,
+            1 if self.default_value is None else 0,
+            "",
+            "",
+            change_cb.name if change_cb else "",
+            change_cb.data_as_string() if change_cb else "",
+            "",
+            "",
+        )
 
-        # format
-        self.sections["format"] = weechat.config_new_section(self.file, "format", 0, 0, "", "", "", "", "", "", "", "", "", "")
-        self.options["format.file_name"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["format"], "file_name", "string",
-            "Format for the display of a file name, {} is replaced by name",
-            "", 0, 0, "[{}]", "[{}]", 0, "", "", "", "", "", ""), "type": "string" }
-        self.options["format.file_url"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["format"], "file_url", "string",
-            "Format for the display of a file URL, {} is replaced by URL",
-            "", 0, 0, "({})", "({})", 0, "", "", "", "", "", ""), "type": "string" }
-        self.options["format.thread_prefix"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["format"], "thread_prefix", "string",
-            "Format for the thread prefix of a post, {} is replaced by id",
-            "", 0, 0, " {} ", " {} ", 0, "", "", "", "", "", ""), "type": "string" }
-        self.options["format.thread_prefix_root"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["format"], "thread_prefix_root", "string",
-            "Format for the thread prefix of a root post, {} is replaced by id",
-            "", 0, 0, "[{}]", "[{}]", 0, "", "", "", "", "", ""), "type": "string" }
+    def _change_cb(self, data, option, value=None):
+        if not self.callback_change:
+            return weechat.WEECHAT_RC_OK
 
-        # color
-        self.sections["color"] = weechat.config_new_section(self.file, "color", 0, 0, "", "", "", "", "", "", "", "", "", "")
-        self.options["color.attachment_field"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["color"], "attachment_field", "color",
-            "Color for the message attachment fields",
-            "", 0, 0, "default", "default", 0, "", "", "", "", "", ""), "type": "color" }
-        self.options["color.attachment_field"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["color"], "attachment_field", "color",
-            "Color for the message attachment fields",
-            "", 0, 0, "default", "default", 0, "", "", "", "", "", ""), "type": "color" }
-        self.options["color.attachment_title"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["color"], "attachment_title", "color",
-            "Color for the message attachment title",
-            "", 0, 0, "*default", "*default", 0, "", "", "", "", "", ""), "type": "color" }
-        self.options["color.bot_suffix"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["color"], "bot_suffix", "color",
-            "Color for the bot suffix in message attachments",
-            "", 0, 0, "darkgray", "darkgray", 0, "", "", "", "", "", ""), "type": "color" }
-        self.options["color.channel_muted"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["color"], "channel_muted", "color",
-            "Color for the muted channels in the buflist",
-            "", 0, 0, "darkgray", "darkgray", 0, "", "", "", "", "", ""), "type": "color" }
-        self.options["color.deleted"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["color"], "deleted", "color",
-            "Color for deleted messages",
-            "", 0, 0, "red", "red", 0, "", "", "", "", "", ""), "type": "color" }
-        self.options["color.edited_suffix"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["color"], "edited_suffix", "color",
-            "Color for edited suffix on edited posts",
-            "", 0, 0, "magenta", "magenta", 0, "", "", "", "", "", ""), "type": "color" }
-        self.options["color.file_downloaded_suffix"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["color"], "file_downloaded_suffix", "color",
-            "Color for the suffix of downloaded files",
-            "", 0, 0, "green", "green", 0, "", "", "", "", "", ""), "type": "color" }
-        self.options["color.file_name"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["color"], "file_name", "color",
-            "Color for the name part of a file",
-            "", 0, 0, "*default", "*default", 0, "", "", "", "", "", ""), "type": "color" }
-        self.options["color.file_url"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["color"], "file_url", "color",
-            "Color for the URL part of a file",
-            "", 0, 0, "default", "default", 0, "", "", "", "", "", ""), "type": "color" }
-        self.options["color.reaction"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["color"], "reaction", "color",
-            "Color for the messages reactions",
-            "", 0, 0, "darkgray", "darkgray", 0, "", "", "", "", "", ""), "type": "color" }
-        self.options["color.reaction_own"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["color"], "reaction_own", "color",
-            "Color for the messages reactions you have added",
-            "", 0, 0, "gray", "gray", 0, "", "", "", "", "", ""), "type": "color" }
-        self.options["color.reference_link"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["color"], "reference_link", "color",
-            "Color for the reference-style links",
-            "", 0, 0, "/gray", "/gray", 0, "", "", "", "", "", ""), "type": "color" }
-        self.options["color.thread_prefix"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["color"], "thread_prefix", "color",
-            "Color for the thread prefix of a post (see also wee_most.look.thread_prefix_user_color)",
-            "", 0, 0, "blue", "blue", 0, "", "", "", "", "", ""), "type": "color" }
-        self.options["color.thread_prefix_root"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["color"], "thread_prefix_root", "color",
-            "Color for the thread prefix of a root post (see also wee_most.look.thread_prefix_user_color)",
-            "", 0, 0, "blue", "blue", 0, "", "", "", "", "", ""), "type": "color" }
-        self.options["color.thread_prefix_suffix"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["color"], "thread_prefix_suffix", "color",
-            "Color for the thread prefix suffix, if empty uses value from weechat.color.chat_prefix_suffix",
-            "", 0, 0, None, None, 1, "", "", "", "", "", ""), "type": "color" }
-        self.options["color.truncated_suffix"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["color"], "truncated_suffix", "color",
-            "Color for truncated suffix on edited posts",
-            "", 0, 0, "yellow", "yellow", 0, "", "", "", "", "", ""), "type": "color" }
+        if data == "inherited_config_changed" and self.value is not None:
+            # the change has no impact
+            return weechat.WEECHAT_RC_OK
 
-        # file
-        self.sections["file"] = weechat.config_new_section(self.file, "file", 0, 0, "", "", "", "", "", "", "", "", "", "")
-        download_dir = os.environ.get("XDG_DOWNLOAD_DIR", "~/Downloads") + "/wee_most"
-        self.options["file.download_location"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["file"], "download_location", "string",
-            "Location for storing downloaded files",
-            "", 0, 0, download_dir, download_dir, 0, "", "", "", "", "", ""), "type": "string" }
+        return self.callback_change.run()
 
-        # server (user can add options)
-        self.sections["server"] = weechat.config_new_section(self.file, "server", 1, 0, "", "", "", "", "", "", "create_server_option_cb", "", "", "")
-        self.options["server.autoconnect"] = { "pointer": weechat.config_new_option(self.file,
-            self.sections["server"], "autoconnect", "string",
-            "Comma separated list of server names to automatically connect to at start",
-            "", 0, 0, "", "", 0, "", "", "", "", "", ""), "type": "list" }
+    def set_value(self, value):
+        if value is None:
+            return weechat.config_option_set_null(self._pointer, 1)
 
-def create_server_option_cb(data, config_file, section, option_name, value):
-    if not re.match('^[a-z]+\.(command_2fa|password|url|username)$', option_name):
-        return weechat.WEECHAT_CONFIG_OPTION_SET_ERROR
-
-    global config
-    config.options["server.{}".format(option_name)] = { "pointer": weechat.config_new_option(config_file,
-        section, option_name, "string", "",
-        "", 0, 0, value, value, 0, "", "", "", "", "", ""), "type": "string" }
-
-    return weechat.WEECHAT_CONFIG_OPTION_SET_OK_CHANGED
-
-def load_default_emojis():
-    emojis_file_path = weechat.info_get("weechat_data_dir", "") + "/wee_most_emojis"
-    try:
-        with open(emojis_file_path, "r") as emojis_file:
-            for emoji in emojis_file:
-                default_emojis.append(emoji.rstrip())
-    except:
-        pass
-
-def channel_completion_cb(data, completion_item, current_buffer, completion):
-    for server in servers.values():
-        weechat.hook_completion_list_add(completion, server.id, 0, weechat.WEECHAT_LIST_POS_SORT)
-        for team in server.teams.values():
-            for channel in team.channels.values():
-                buffer_name = weechat.buffer_get_string(channel.buffer, "short_name")
-                weechat.hook_completion_list_add(completion, buffer_name, 0, weechat.WEECHAT_LIST_POS_SORT)
-
-    return weechat.WEECHAT_RC_OK
-
-def private_completion_cb(data, completion_item, current_buffer, completion):
-    for server in servers.values():
-        for channel in server.channels.values():
-            buffer_name = weechat.buffer_get_string(channel.buffer, "short_name")
-            weechat.hook_completion_list_add(completion, buffer_name, 0, weechat.WEECHAT_LIST_POS_SORT)
-    return weechat.WEECHAT_RC_OK
+        return weechat.config_option_set(self._pointer, value, 1)
 
 
-def server_completion_cb(data, completion_item, current_buffer, completion):
-    for server_id in servers:
-        weechat.hook_completion_list_add(completion, server_id, 0, weechat.WEECHAT_LIST_POS_SORT)
-    return weechat.WEECHAT_RC_OK
+@dataclass
+class WeeChatConfigOptionGlobal(WeeChatConfigOptionBase):
+    def __post_init__(self):
+        self._pointer = weechat.config_get(self.name)
 
-def slash_command_completion_cb(data, completion_item, current_buffer, completion):
-    slash_commands = [ "away", "code", "collapse", "dnd", "echo", "expand", "groupmsg", "header",
-                       "help", "invite", "invite_people", "join", "kick", "leave", "logout", "me",
-                       "msg", "mute", "offline", "online", "purpose", "rename", "search", "settings",
-                       "shortcuts", "shrug", "status" ]
 
-    for slash_command in slash_commands:
-        weechat.hook_completion_list_add(completion, slash_command, 0, weechat.WEECHAT_LIST_POS_SORT)
-    return weechat.WEECHAT_RC_OK
 
-def nick_completion_cb(data, completion_item, current_buffer, completion):
-    server = get_server_from_buffer(current_buffer)
-    if not server:
+
+@dataclass
+class WeeChatHookBase:
+    _pointer: str = field(init=False)
+    _: KW_ONLY
+    callback: WeeChatCallback | None = None
+
+    def unload(self):
+        weechat.unhook(self._pointer)
+
+
+@dataclass
+class WeeChatHookCommand(WeeChatHookBase):
+    command: str
+    description: str
+    args: str
+    args_description: str
+    completion: str
+
+    def __post_init__(self):
+        self._pointer = weechat.hook_command(
+            self.command,
+            self.description,
+            self.args,
+            self.args_description,
+            self.completion,
+            self.callback.name,
+            self.callback.data_as_string(),
+        )
+
+
+@dataclass
+class WeeChatHookCompletion(WeeChatHookBase):
+    item: str
+    description: str
+
+    def __post_init__(self):
+        self._pointer = weechat.hook_completion(
+            self.item,
+            self.description,
+            self.callback.name,
+            self.callback.data_as_string(),
+        )
+
+
+@dataclass
+class WeeChatHookConfig(WeeChatHookBase):
+    name: str
+
+    def __post_init__(self):
+        self._pointer = weechat.hook_config(
+            self.name,
+            self.callback.name,
+            self.callback.data_as_string(),
+        )
+
+
+@dataclass
+class WeeChatHookFD(WeeChatHookBase):
+    fd: int
+    read: bool
+    write: bool
+
+    def __post_init__(self):
+        self._pointer = weechat.hook_fd(
+            self.fd,
+            1 if self.read else 0,
+            1 if self.write else 0,
+            0,
+            self.callback.name,
+            self.callback.data_as_string(),
+        )
+
+
+@dataclass
+class WeeChatHookHSignal(WeeChatHookBase):
+    name: str
+
+    def __post_init__(self):
+        self._pointer = weechat.hook_hsignal(
+            self.name,
+            self.callback.name,
+            self.callback.data_as_string(),
+        )
+
+
+@dataclass
+class WeeChatHookProcess(WeeChatHookBase):
+    command: str
+
+    def __post_init__(self):
+        self._pointer = weechat.hook_process(
+            self.command,
+            0,
+            "",
+            "",
+        )
+
+
+@dataclass
+class WeeChatHookProcessHashTable(WeeChatHookBase):
+    command: str
+    args: dict
+    timeout: int
+
+    def __post_init__(self):
+        self._pointer = weechat.hook_process_hashtable(
+            self.command,
+            self.args,
+            self.timeout,
+            self.callback.name,
+            self.callback.data_as_string(),
+        )
+
+
+@dataclass
+class WeeChatHookSignal(WeeChatHookBase):
+    name: str
+
+    def __post_init__(self):
+        self._pointer = weechat.hook_signal(
+            self.name,
+            self.callback.name,
+            self.callback.data_as_string(),
+        )
+
+
+@dataclass
+class WeeChatHookTimer(WeeChatHookBase):
+    interval: int
+
+    def __post_init__(self):
+        self._pointer = weechat.hook_timer(
+            self.interval,
+            0,
+            0,
+            self.callback.name,
+            self.callback.data_as_string(),
+        )
+
+
+@dataclass
+class WeeChatHookUrl(WeeChatHookBase):
+    url: str
+    options: dict
+    timeout: int
+
+    def __post_init__(self):
+        self._pointer = weechat.hook_url(
+            self.url,
+            self.options,
+            self.timeout,
+            self.callback.name,
+            self.callback.data_as_string(),
+        )
+
+
+
+
+@dataclass
+class WeeChatNicklist:
+    buffer: WeeChatBufferBase
+
+    def add_nick(self, group, name, color):
+        weechat.nicklist_add_nick(self.buffer._pointer, group, name, color, "", color, 1)
+
+    def remove_nick(self, name):
+        nick = weechat.nicklist_search_nick(self.buffer._pointer, "", name)
+        if nick:
+            weechat.nicklist_remove_nick(self.buffer._pointer, nick)
+
+    def create_group(self, name, color):
+        return weechat.nicklist_add_group(self.buffer._pointer, "", name, color, 1)
+
+    def get_group(self, name):
+        return weechat.nicklist_search_group(self.buffer._pointer, "", name)
+
+    def remove_empty_groups(self):
+        root = weechat.hdata_pointer(weechat.hdata_get("buffer"), self.buffer._pointer, "nicklist_root")
+        group = weechat.hdata_pointer(weechat.hdata_get("nick_group"), root, "children")
+
+        while group:
+            if not weechat.hdata_pointer(weechat.hdata_get("nick_group"), group, "last_nick"):
+                # tried deleting or marking group as not visible via hdata_update but it doesn't seem to work
+                name = weechat.hdata_string(weechat.hdata_get("nick_group"), group, "name")
+                g = weechat.nicklist_search_group(self.buffer._pointer, "", name)
+                weechat.nicklist_remove_group(self.buffer._pointer, g)
+
+            group = weechat.hdata_pointer(weechat.hdata_get("nick_group"), group, "next_group")
+
+
+
+
+class Buffer(WeeChatBuffer):
+    callback_close: WeeChatCallback | None = field(init=False)
+
+    def __post_init__(self):
+        self.callback_close = WeeChatCallback(container_close_cb)
+
+        super().__post_init__()
+
+        if self.type == "server":
+            buffer_to_merge_with = get_buffer_to_merge_with()
+            if buffer_to_merge_with:
+                self.merge_with(buffer_to_merge_with)
+
+    def update_last_line_matching_tag(self, tag, data):
+        line_data = self._get_last_line_data_matching_tag(tag)
+
+        if not line_data:
+            return
+
+        weechat.hdata_update(weechat.hdata_get("line_data"), line_data, data)
+
+    def _get_last_line_data_matching_tag(self, tag):
+        lines = weechat.hdata_pointer(weechat.hdata_get("buffer"), self._pointer, "lines")
+        line = weechat.hdata_pointer(weechat.hdata_get("lines"), lines, "last_line")
+
+        while line:
+            line_data = weechat.hdata_pointer(weechat.hdata_get("line"), line, "data")
+            if self._line_has_tag(line_data, tag):
+                return line_data
+            line = weechat.hdata_pointer(weechat.hdata_get("line"), line, "prev_line")
+
+        return None
+
+    def _line_has_tag(self, line_data, tag):
+        tags_count = weechat.hdata_integer(weechat.hdata_get("line_data"), line_data, "tags_count")
+
+        for i in range(tags_count):
+            t = weechat.hdata_string(weechat.hdata_get("line_data"), line_data, f"{i}|tags_array")
+
+            if t == tag:
+                return True
+
+        return False
+
+
+def container_close_cb(data, buffer_pointer):
+    container = get_buffer_container_from_buffer_pointer(buffer_pointer)
+
+    if not container:
         return weechat.WEECHAT_RC_OK
 
-    channel = server.get_channel_from_buffer(current_buffer)
-    if not channel:
-        return weechat.WEECHAT_RC_OK
-
-    for user in channel.users.values():
-        weechat.completion_list_add(completion, user.username, 1, weechat.WEECHAT_LIST_POS_SORT)
-        weechat.completion_list_add(completion, "@{}".format(user.username), 1, weechat.WEECHAT_LIST_POS_SORT)
+    container.buffer.invalidate()
+    container.unload()
 
     return weechat.WEECHAT_RC_OK
 
-def emoji_completion_cb(data, completion_item, current_buffer, completion):
-    server = get_server_from_buffer(current_buffer)
-    if not server:
-        return weechat.WEECHAT_RC_OK
 
-    for emoji in default_emojis:
-        weechat.completion_list_add(completion, ":{}:".format(emoji), 0, weechat.WEECHAT_LIST_POS_SORT)
 
-    for emoji in server.custom_emojis:
-        weechat.completion_list_add(completion, ":{}:".format(emoji), 0, weechat.WEECHAT_LIST_POS_SORT)
 
-    return weechat.WEECHAT_RC_OK
+@dataclass
+class Request:
+    path: str
+    callback: WeeChatCallback | None = None
+    query_params: dict | None = None
+    body_params: dict | None = None
+    options: dict | None = None
 
-def mention_completion_cb(data, completion_item, current_buffer, completion):
-    server = get_server_from_buffer(current_buffer)
-    if not server:
-        return weechat.WEECHAT_RC_OK
 
-    for mention in mentions:
-        weechat.completion_list_add(completion, mention, 0, weechat.WEECHAT_LIST_POS_SORT)
-
-    return weechat.WEECHAT_RC_OK
-
-Command = namedtuple("Command", ["name", "args", "description", "completion"])
-
-commands = [
-    Command(
-        name = "server add",
-        args = "<server-name>",
-        description = "add a server",
-        completion = "",
-    ),
-    Command(
-        name = "connect",
-        args = "<server-name>",
-        description = "connect to a server",
-        completion = "",
-    ),
-    Command(
-        name = "disconnect",
-        args = "<server-name>",
-        description = "disconnect from a server",
-        completion = "%(mattermost_server_commands)",
-    ),
-    Command(
-        name = "slash",
-        args = "<mattermost-command>",
-        description = "send a plain slash command",
-        completion = "%(mattermost_slash_commands)",
-    ),
-    Command(
-        name = "reply",
-        args = "<post-id> <message>",
-        description = "reply to a post",
-        completion = "",
-    ),
-    Command(
-        name = "react",
-        args = "<post-id> <emoji-name>",
-        description = "react to a post",
-        completion = "",
-    ),
-    Command(
-        name = "unreact",
-        args = "<post-id> <emoji-name>",
-        description = "remove a reaction to a post",
-        completion = "",
-    ),
-    Command(
-        name = "delete",
-        args = "<post-id>",
-        description = "delete a post",
-        completion = "",
-    ),
-]
-
-def mattermost_channel_buffer_required(f):
+def api_endpoint(f):
     @wraps(f)
-    def wrapper(args, buffer):
-        buffer_name = weechat.buffer_get_string(buffer, "name")
-        buffer_type = weechat.buffer_get_string(buffer, "localvar_type")
-        if not buffer_name.startswith("wee_most.") or buffer_type == "server":
-            command_name = f.__name__.replace("command_", "", 1)
-            weechat.prnt("", '{}wee_most: command "{}" must be executed on a Mattermost channel buffer'.format(weechat.prefix("error"), command_name))
-            return weechat.WEECHAT_RC_ERROR
-
-        return f(args, buffer)
+    def wrapper(self, **kwargs):
+        request = f(self, **kwargs)
+        if request:
+            self._requests_queue.append(request)
 
     return wrapper
 
 
-def command_server_add(args, buffer):
-    if 1 != len(args.split()):
-        write_command_error("server add {}".format(args), "Error with subcommand arguments")
-        return weechat.WEECHAT_RC_ERROR
+class ServerApi:
+    def __init__(self, server):
+        self._server = server
+        self._requests_queue = []
+        self._hooks = []
 
-    config.add_server_options(args)
+        self._hooks.append(
+            WeeChatHookTimer(
+                int(0.2 * 1000),
+                callback=WeeChatCallback(request_queue_next_cb, [self._server.id]),
+            )
+        )
 
-    weechat.prnt("", 'Server "{}" added. You should now configure it.'.format(args))
-    weechat.prnt("", "/set wee_most.server.{}.*".format(args))
+    def unload(self):
+        for hook in self._hooks:
+            hook.unload()
 
-    return weechat.WEECHAT_RC_OK
-
-def command_connect(args, buffer):
-    if 1 != len(args.split()):
-        write_command_error("connect {}".format(args), "Error with subcommand arguments")
-        return weechat.WEECHAT_RC_ERROR
-    return connect_server(args)
-
-def command_disconnect(args, buffer):
-    if 1 != len(args.split()):
-        write_command_error("disconnect {}".format(args), "Error with subcommand arguments")
-        return weechat.WEECHAT_RC_ERROR
-    return disconnect_server(args)
-
-def command_server(args, buffer):
-    if 0 == len(args.split()):
-        write_command_error("server {}".format(args), "Error with subcommand arguments")
-        return weechat.WEECHAT_RC_ERROR
-
-    command, _, args = args.partition(" ")
-
-    if command == "add":
-        return command_server_add(args, buffer)
-
-    write_command_error("server {} {}".format(command, args), "Invalid server subcommand")
-    return weechat.WEECHAT_RC_ERROR
-
-@mattermost_channel_buffer_required
-def command_slash(args, buffer):
-    if 0 == len(args.split()):
-        write_command_error("slash {}".format(args), "Error with subcommand arguments")
-        return weechat.WEECHAT_RC_ERROR
-
-    server = get_server_from_buffer(buffer)
-    channel = server.get_channel_from_buffer(buffer)
-
-    if hasattr(channel, 'team'):
-        team_id = channel.team.id
-    else:
-        team_id = list(server.teams.keys())[0]
-
-    run_post_command(team_id, channel.id, "/{}".format(args), server, "singularity_cb", buffer)
-
-    return weechat.WEECHAT_RC_OK
-
-def mattermost_command_cb(data, buffer, command):
-    if 0 == len(command.split()):
-        write_command_error("", "Missing subcommand")
-        return weechat.WEECHAT_RC_ERROR
-
-    prefix, _, args = command.partition(" ")
-    command_function_name = "command_{}".format(prefix)
-
-    if command_function_name not in globals():
-        write_command_error(command, "Invalid subcommand")
-        return weechat.WEECHAT_RC_ERROR
-
-    return globals()[command_function_name](args, buffer)
-
-@mattermost_channel_buffer_required
-def command_reply(args, buffer):
-    if 2 != len(args.split(" ", 1)):
-        write_command_error("reply {}".format(args), "Error with subcommand arguments")
-        return weechat.WEECHAT_RC_ERROR
-
-    post_id, _, message = args.partition(" ")
-
-    server = get_server_from_buffer(buffer)
-    channel = server.get_channel_from_buffer(buffer)
-    post = channel.posts.get(post_id, None)
-
-    if not post:
-        server.print_error('Cannot find post id "{}"'.format(post_id))
-        return weechat.WEECHAT_RC_ERROR
-
-    new_post = {
-        "channel_id": channel.id,
-        "message": message,
-        "root_id": post.root_id or post.id,
-    }
-
-    run_post_post(new_post, server, "post_post_cb", buffer)
-
-    return weechat.WEECHAT_RC_OK
-
-@mattermost_channel_buffer_required
-def command_react(args, buffer):
-    if 2 != len(args.split()):
-        write_command_error("react {}".format(args), "Error with subcommand arguments")
-        return weechat.WEECHAT_RC_ERROR
-
-    post_id, _, emoji_name = args.partition(" ")
-    emoji_name = emoji_name.strip(":")
-
-    server = get_server_from_buffer(buffer)
-
-    run_post_reaction(emoji_name, post_id, server, "singularity_cb", buffer)
-
-    return weechat.WEECHAT_RC_OK
-
-@mattermost_channel_buffer_required
-def command_unreact(args, buffer):
-    if 2 != len(args.split()):
-        write_command_error("unreact {}".format(args), "Error with subcommand arguments")
-        return weechat.WEECHAT_RC_ERROR
-
-    post_id, _, emoji_name = args.partition(" ")
-    emoji_name = emoji_name.strip(":")
-
-    server = get_server_from_buffer(buffer)
-
-    run_delete_reaction(emoji_name, post_id, server, "singularity_cb", buffer)
-
-    return weechat.WEECHAT_RC_OK
-
-@mattermost_channel_buffer_required
-def command_delete(args, buffer):
-    if 1 != len(args.split()):
-        write_command_error("delete {}".format(args), "Error with subcommand arguments")
-        return weechat.WEECHAT_RC_ERROR
-
-    server = get_server_from_buffer(buffer)
-
-    run_delete_post(args, server, "singularity_cb", buffer)
-
-    return weechat.WEECHAT_RC_OK
-
-def write_command_error(args, message):
-    weechat.prnt("", weechat.prefix("error") + message + ' "/mattermost ' + args + '" (help on command: /help mattermost)')
-
-class File:
-    dir_path_tmp = tempfile.mkdtemp()
-
-    def __init__(self, server, post, **kwargs):
-        self.id = kwargs["id"]
-        self.name = kwargs["name"]
-        self.extension = kwargs["extension"]
-        self.server = server
-        self.post = post
-        self.url = server.url + "/api/v4/files/{}".format(self.id)
-        self.dir_path = os.path.expanduser(config.get_value("file", "download_location"))
-
-    def render(self):
-        name = colorize(config.get_value("format", "file_name").format(self.name), config.get_value("color", "file_name"))
-        url = colorize(config.get_value("format", "file_url").format(self.url), config.get_value("color", "file_url"))
-
-        text = "{}{}".format(name, url)
-
-        if self._is_downloaded():
-            text += " {}".format(colorize(config.get_value("look", "file_downloaded_suffix"), config.get_value("color", "file_downloaded_suffix")))
-
-        return text
-
-    def _path(self, temporary=False):
-        if temporary:
-            return "{}/{}.{}".format(self.dir_path_tmp, self.id, self.extension)
-
-        return "{}/{}".format(self.dir_path, self.name)
-
-    def _is_downloaded(self):
-        return os.path.isfile(self._path())
-
-    def download(self, temporary=False, open=False):
-        file_path = self._path(temporary)
-
-        if open and os.path.isfile(file_path):
-            File.open(file_path)
+    def request_queue_next(self):
+        try:
+            request = self._requests_queue.pop(0)
+        except IndexError:
             return
 
-        if not temporary and not os.path.exists(self.dir_path):
-            try:
-                os.makedirs(self.dir_path)
-            except:
-                self.server.print_error("Failed to create directory for downloads: {}".format(self.dir_path))
-                return
+        self._http_request(request)
 
-        cb_data = "{}|{}|{}|{}|{}".format(self.server.id, self.post.channel.id, self.post.id, file_path, int(open))
-        run_get_file(self.id, file_path, self.server, "file_get_cb", cb_data)
+    def _http_request(self, request):
+        url = self._server.api_url(request.path)
+        if request.query_params:
+            url += f"?{urllib.parse.urlencode(request.query_params)}"
 
-    @staticmethod
-    def open(path):
-        weechat.hook_process('xdg-open "{}"'.format(path), 0, "", "")
+        options = {
+            **(request.options if request.options else {}),
+            "failonerror": "1",
+            "httpheader": f"Authorization: Bearer {self._server.token}",
+        }
 
-def file_get_cb(data, command, rc, out, err):
-    server_id, channel_id, post_id, file_path, open = data.split("|")
-    server = servers[server_id]
+        if request.body_params:
+            options["postfields"] = json.dumps(request.body_params)
 
-    if rc != 0:
-        server.print_error("An error occurred while downloading file")
-        return weechat.WEECHAT_RC_ERROR
+        callback = request.callback
+        if not callback:
+            callback = WeeChatCallback(noop_cb)
 
-    if open == "1":
-        File.open(file_path)
+        # automatically prepend server id as callback data
+        callback.data.insert(0, self._server.id)
+
+        WeeChatHookUrl(url, options, 30 * 1000, callback=callback)
+
+    @api_endpoint
+    def get_user_teams(self, *, callback):
+        return Request(
+            path="users/me/teams",
+            callback=callback,
+        )
+
+    @api_endpoint
+    def get_team(self, *, team_id, callback):
+        return Request(
+            path=f"teams/{team_id}",
+            callback=callback,
+        )
+
+    @api_endpoint
+    def get_users(self, *, page=0, callback):
+        return Request(
+            path="users",
+            callback=callback,
+            query_params={"per_page": 200, "page": page},
+        )
+
+    @api_endpoint
+    def get_user(self, *, user_id, callback):
+        return Request(
+            path=f"users/{user_id}",
+            callback=callback,
+        )
+
+    @api_endpoint
+    def get_custom_emojis(self, *, page=0, callback):
+        return Request(
+            path="emoji",
+            callback=callback,
+            query_params={"per_page": 150, "page": page},
+        )
+
+    @api_endpoint
+    def user_login(self, *, token_2fa, callback):
+        body_params = {
+            "login_id": self._server.config.username.value,
+            "password": self._server.config.password.value,
+        }
+        if token_2fa:
+            body_params["token"] = token_2fa
+
+        return Request(
+            path="users/login",
+            callback=callback,
+            body_params=body_params,
+        )
+
+    @api_endpoint
+    def get_channel(self, *, channel_id, callback):
+        return Request(
+            path=f"channels/{channel_id}",
+            callback=callback,
+        )
+
+    @api_endpoint
+    def get_user_team_channels(self, *, team_id, callback):
+        return Request(
+            path=f"users/me/teams/{team_id}/channels",
+            callback=callback,
+        )
+
+    @api_endpoint
+    def post_post(self, *, post, callback=None):
+        body_params = {
+            "channel_id": post["channel_id"],
+            "message": post["message"],
+        }
+        if "root_id" in post:
+            body_params["root_id"] = post["root_id"]
+
+        return Request(
+            path="posts",
+            callback=callback,
+            body_params=body_params,
+        )
+
+    @api_endpoint
+    def post_command(self, *, team_id, channel_id, command, callback=None):
+        return Request(
+            path="commands/execute",
+            callback=callback,
+            body_params={
+                "channel_id": channel_id,
+                "team_id": team_id,
+                "command": command,
+            },
+        )
+
+    @api_endpoint
+    def get_channel_posts_around_oldest_unread(self, *, channel_id, callback):
+        return Request(
+            path=f"users/me/channels/{channel_id}/posts/unread",
+            callback=callback,
+        )
+
+    @api_endpoint
+    def get_channel_posts(self, *, channel_id, callback, after_post_id=None, since=None):
+        query_params = {}
+        if after_post_id:
+            query_params["after"] = after_post_id
+        elif since:
+            # incompatible with "after"
+            query_params["since"] = since
+
+        return Request(
+            path=f"channels/{channel_id}/posts",
+            callback=callback,
+            query_params=query_params,
+        )
+
+    @api_endpoint
+    def get_channel_members(self, *, channel_id, page=0, callback):
+        return Request(
+            path=f"channels/{channel_id}/members",
+            callback=callback,
+            query_params={"per_page": 200, "page": page},
+        )
+
+    @api_endpoint
+    def get_user_channel_members(self, *, page=0, callback):
+        return Request(
+            path="users/me/channel_members",
+            callback=callback,
+            query_params={"per_page": 100, "page": page},
+        )
+
+    @api_endpoint
+    def post_users_status_ids(self, *, user_ids, callback):
+        if not user_ids:
+            return None
+
+        return Request(
+            path="users/status/ids",
+            callback=callback,
+            body_params=user_ids,
+        )
+
+    @api_endpoint
+    def post_channel_view(self, *, channel_id, callback=None):
+        return Request(
+            path="channels/members/me/view",
+            callback=callback,
+            body_params={"channel_id": channel_id},
+        )
+
+    @api_endpoint
+    def post_reaction(self, *, emoji_name, post_id, callback=None):
+        return Request(
+            path="reactions",
+            callback=callback,
+            body_params={
+                "user_id": self._server.me.id,
+                "post_id": post_id,
+                "emoji_name": emoji_name.strip(":"),
+                "create_at": int(time.time() * 1000),
+            },
+        )
+
+    @api_endpoint
+    def delete_reaction(self, *, emoji_name, post_id, callback=None):
+        return Request(
+            path=f"users/me/posts/{post_id}/reactions/{emoji_name.strip(':')}",
+            callback=callback,
+            options={"customrequest": "DELETE"},
+        )
+
+    @api_endpoint
+    def delete_post(self, *, post_id, callback=None):
+        return Request(
+            path=f"posts/{post_id}",
+            callback=callback,
+            options={"customrequest": "DELETE"},
+        )
+
+    @api_endpoint
+    def get_file(self, *, file_id, file_out_path, callback):
+        return Request(
+            path=f"files/{file_id}",
+            callback=callback,
+            options={"file_out": file_out_path},
+        )
+
+    @api_endpoint
+    def get_preferences(self, *, callback):
+        return Request(
+            path="users/me/preferences",
+            callback=callback,
+        )
+
+
+def request_queue_next_cb(server_id, remaining_calls):
+    server = shared.servers[server_id]
+    server.api.request_queue_next()
+    return weechat.WEECHAT_RC_OK
+
+
+
+
+def api_endpoint_callback(f):
+    @wraps(f)
+    def wrapper(data, url, options, output):
+        server_id, *data = WeeChatCallback.split_data(data)
+        server = shared.servers[server_id]
+
+        if "error" in output:
+            server = shared.servers[server_id]
+
+            if "response_code" in output and output["response_code"] == "401":
+                server.buffer.print(
+                    "Your token has expired or your credentials are invalid, please reconnect", error=True
+                )
+                server.delete_saved_token()
+                return weechat.WEECHAT_RC_ERROR
+
+            server.buffer.print(f"An error occurred while calling {url}: {output['error']}", error=True)
+            return weechat.WEECHAT_RC_ERROR
+
+        if "output" in output:
+            response = json.loads(output["output"])
+        else:
+            # no "output" when "file_out" is set
+            response = None
+
+        try:
+            err = f(server, data, response, output["headers"])
+        except (ChannelNotFoundError, PostNotFoundError):
+            return weechat.WEECHAT_RC_ERROR
+
+        if err:
+            return weechat.WEECHAT_RC_ERROR
+
+        return weechat.WEECHAT_RC_OK
+
+    return wrapper
+
+
+@api_endpoint_callback
+def noop_cb(server, data, response, headers):
+    """
+    Callback used only to check the presence of error
+    """
+
+
+@api_endpoint_callback
+def hydrate_channel_posts_cb(server, data, response, headers):
+    channel_id = data[0]
+    channel = server.get_channel(channel_id)
+
+    if not response["order"]:
+        channel.set_loading(False)
+        return
+
+    for post_id in reversed(response["order"]):
+        try:
+            post = Post(channel, **response["posts"][post_id])
+        except DeletedPostError:
+            continue
+
+        if not channel.is_unread_marker_set and not post.read:
+            channel.buffer.unread = ""
+            channel.is_unread_marker_set = True
+
+    if "" != response["next_post_id"]:
+        server.api.get_channel_posts(
+            after_post_id=post.id,
+            channel_id=channel.id,
+            callback=WeeChatCallback(
+                hydrate_channel_posts_cb,
+                [channel_id],
+            ),
+        )
     else:
-        channel = server.get_channel(channel_id)
-        post = channel.posts[post_id]
-        channel.update_post(post)
+        channel.set_loading(False)
+
+
+@api_endpoint_callback
+def hydrate_channel_users_cb(server, data, response, headers):
+    channel_id, page = data
+    page = int(page)
+    channel = server.get_channel(channel_id)
+
+    if len(response) == 200:
+        server.api.get_channel_members(
+            channel_id=channel.id,
+            page=page + 1,
+            callback=WeeChatCallback(
+                hydrate_channel_users_cb,
+                [channel_id, page + 1],
+            ),
+        )
+
+    for user_data in response:
+        channel.users.add(user_data["user_id"])
+
+
+@api_endpoint_callback
+def load_channels_cb(server, data, response, headers):
+    page = data[0]
+    page = int(page)
+
+    if len(response) == 100:
+        server.api.get_user_channel_members(
+            page=page + 1,
+            callback=WeeChatCallback(
+                load_channels_cb,
+                [page + 1],
+            ),
+        )
+
+    for member_data in response:
+        try:
+            channel = server.get_channel(member_data["channel_id"])
+        except ChannelNotFoundError:
+            continue
+
+        channel.last_viewed_at = member_data["last_viewed_at"]
+
+        if member_data["notify_props"]["mark_unread"] == "all":
+            channel.unmute()
+        else:
+            channel.mute()
+
+        channel.load()
+
+
+@api_endpoint_callback
+def hydrate_channel_users_status_cb(server, data, response, headers):
+    channel_id = data[0]
+    channel = server.get_channel(channel_id)
+
+    for user_data in response:
+        user = channel.users.get(user_data["user_id"])
+        if not user:
+            continue
+        user.status = user_data["status"]
+
+    channel.users.refresh()
+
+
+@api_endpoint_callback
+def update_direct_channels_name_cb(server, data, response, headers):
+    for user_data in response:
+        try:
+            channel = server.get_direct_channel(user_data["user_id"])
+        except ChannelNotFoundError:
+            continue
+
+        channel.set_status(user_data["status"])
+
+
+@api_endpoint_callback
+def update_custom_emojis_cb(server, data, response, headers):
+    page = data[0]
+    page = int(page)
+
+    for emoji in response:
+        server.custom_emojis.append(emoji["name"])
+
+    if len(response) == 150:
+        server.api.get_custom_emojis(
+            page=page + 1,
+            callback=WeeChatCallback(
+                update_custom_emojis_cb,
+                [page + 1],
+            ),
+        )
+
+
+@api_endpoint_callback
+def connect_server_team_channel_cb(server, data, response, headers):
+    try:
+        channel = create_channel(response, server)
+    except (HiddenChannelError, DuplicatedChannelError):
+        return
+
+    if isinstance(channel, DirectChannel):
+        server.fetch_direct_channels_user_status(channel)
+
+    # this is only used for channel appearing so shouldn't be muted immediately
+    channel.load()
+
+
+@api_endpoint_callback
+def connect_server_team_channels_cb(server, data, response, headers):
+    for channel_data in response:
+        try:
+            create_channel(channel_data, server)
+        except (HiddenChannelError, DuplicatedChannelError):
+            continue
+
+    server.fetch_direct_channels_user_status()
+
+    server.api.get_user_channel_members(
+        callback=WeeChatCallback(
+            load_channels_cb,
+            [0],
+        ),
+    )
+
+
+@api_endpoint_callback
+def connect_server_users_cb(server, data, response, headers):
+    page = data[0]
+    page = int(page)
+
+    for user in response:
+        if user["id"] == server.me.id:
+            server.register_user(server.me)
+        else:
+            server.register_user(User(**user))
+
+    if len(response) == 200:
+        server.api.get_users(
+            page=page + 1,
+            callback=WeeChatCallback(
+                connect_server_users_cb,
+                [page + 1],
+            ),
+        )
+    else:
+        server.api.get_user_teams(
+            callback=WeeChatCallback(connect_server_teams_cb),
+        )
+
+
+@api_endpoint_callback
+def connect_server_preferences_cb(server, data, response, headers):
+    for pref in response:
+        if pref["category"] in ["direct_channel_show", "group_channel_show"] and pref["value"] == "false":
+            server.closed_channels[pref["name"]] = None  # will contain channel id if encountered later
+
+
+@api_endpoint_callback
+def connect_server_teams_cb(server, data, response, headers):
+    for team_data in response:
+        team = Team(server, **team_data)
+
+        server.api.get_user_team_channels(
+            team_id=team.id,
+            callback=WeeChatCallback(connect_server_team_channels_cb),
+        )
+
+
+@api_endpoint_callback
+def connect_server_team_cb(server, data, response, headers):
+    team = Team(server, **response)
+
+    server.api.get_user_team_channels(
+        team_id=team.id,
+        callback=WeeChatCallback(connect_server_team_channels_cb),
+    )
+
+
+@api_endpoint_callback
+def new_user_cb(server, data, response, headers):
+    server.register_user(User(**response))
+
+
+@api_endpoint_callback
+def connect_server_cb(server, data, response, headers):
+    if "login" in data:
+        token_search = re.search(r"[tT]oken: (\w*)", headers)
+        server.token = token_search.group(1)
+        server.save_token()
+
+    server.init_me(**response)
+    server.load()
+
+
+@api_endpoint_callback
+def file_get_cb(server, data, response, headers):
+    channel_id, post_id, file_id, action = data
+
+    channel = server.get_channel(channel_id)
+    post = channel.get_post(post_id)
+
+    if action == "open":
+        post.open_files(file_id)
+    elif action == "save":
+        post.save_files(file_id)
+
+
+
+
+class ServerWebSocket:
+    def __init__(self, server):
+        self.last_ping_time = 0
+        self.last_pong_time = 0
+        self._hooks = []
+
+        try:
+            url = server.api_url("websocket").replace("http", "ws", 1)
+            self._ws = create_connection(url, origin=server.url())
+            self._ws.sock.setblocking(0)
+
+            params = {
+                "seq": 1,
+                "action": "authentication_challenge",
+                "data": {
+                    "token": server.token,
+                },
+            }
+
+            self._hooks.append(
+                WeeChatHookFD(
+                    self._ws.sock.fileno(),
+                    True,
+                    False,
+                    callback=WeeChatCallback(receive_ws_cb, [server.id]),
+                )
+            )
+
+            self._ws.send(json.dumps(params))
+        except (OSError, WebSocketException) as e:
+            raise ServerWebSocketException("Failed to initialize connection") from e
+
+        self._hooks.append(
+            WeeChatHookTimer(
+                5 * 1000,
+                callback=WeeChatCallback(ws_ping_cb, [server.id]),
+            )
+        )
+
+    def close(self):
+        self._ws.close()
+
+        for hook in self._hooks:
+            hook.unload()
+
+
+class ServerWebSocketException(Exception):
+    pass
+
+
+def ws_ping_cb(server_id, remaining_calls):
+    server = shared.servers[server_id]
+    ws = server.ws
+
+    if ws.last_pong_time < ws.last_ping_time:
+        server.handle_lost_connection()
+        return weechat.WEECHAT_RC_OK
+
+    try:
+        ws._ws.ping()
+        ws.last_ping_time = time.time()
+        server.ws = ws
+    except (OSError, WebSocketConnectionClosedException):
+        server.handle_lost_connection()
 
     return weechat.WEECHAT_RC_OK
 
-class Post:
+
+def receive_ws_cb(server_id, data):
+    server = shared.servers[server_id]
+    ws = server.ws
+
+    while True:
+        try:
+            opcode, data = ws._ws.recv_data(control_frame=True)
+        except SSLWantReadError:
+            return weechat.WEECHAT_RC_OK
+        except (OSError, WebSocketConnectionClosedException, WebSocketTimeoutException):
+            return weechat.WEECHAT_RC_OK
+
+        if opcode == ABNF.OPCODE_PONG:
+            ws.last_pong_time = time.time()
+            server.ws = ws
+            return weechat.WEECHAT_RC_OK
+
+        if data:
+            message = json.loads(data.decode("utf-8"))
+            server.ws_message_handler.handle(message)
+
+    return weechat.WEECHAT_RC_OK
+
+
+
+
+class ServerWebSocketMessageHandler:
+    def __init__(self, server):
+        self.server = server
+
+    def handle(self, message):
+        try:
+            handler = getattr(self, f"_handle_{message['event']}")
+            handler(message["data"], message["broadcast"])
+        except (KeyError, AttributeError):
+            return
+        except (ChannelNotFoundError, PostNotFoundError, DeletedPostError):
+            return
+
+    def _connect_server_team_channel(self, channel_id, server):
+        server.api.get_channel(
+            channel_id=channel_id,
+            callback=WeeChatCallback(connect_server_team_channel_cb),
+        )
+
+    def _handle_posted(self, data, broadcast):
+        post = json.loads(data["post"])
+
+        channel = self.server.get_channel(broadcast["channel_id"])
+        if channel.is_loading():
+            return
+
+        post = Post(channel, **post)
+        channel.write_post(post.id)
+
+        if channel.buffer.is_current():
+            post.channel.mark_as_read()
+
+    def _handle_reaction_added(self, data, broadcast):
+        reaction_data = json.loads(data["reaction"])
+        channel = self.server.get_channel(broadcast["channel_id"])
+        post = channel.get_post(reaction_data["post_id"])
+        post.add_reaction(Reaction(self.server, **reaction_data))
+        channel.update_post(post.id)
+
+    def _handle_reaction_removed(self, data, broadcast):
+        reaction_data = json.loads(data["reaction"])
+        channel = self.server.get_channel(broadcast["channel_id"])
+        post = channel.get_post(reaction_data["post_id"])
+        post.remove_reaction(Reaction(self.server, **reaction_data))
+        channel.update_post(post.id)
+
+    def _handle_post_edited(self, data, broadcast):
+        post_data = json.loads(data["post"])
+        channel = self.server.get_channel(post_data["channel_id"])
+        post = Post(channel, **post_data)
+        channel.update_post(post.id)
+
+    def _handle_post_deleted(self, data, broadcast):
+        post_data = json.loads(data["post"])
+        channel = self.server.get_channel(post_data["channel_id"])
+        post = channel.get_post(post_data["id"])
+        channel.remove_post(post.id)
+
+    def _handle_channel_created(self, data, broadcast):
+        self._connect_server_team_channel(broadcast["channel_id"], self.server)
+
+    def _handle_channel_member_updated(self, data, broadcast):
+        channel_member_data = json.loads(data["channelMember"])
+        if channel_member_data["user_id"] == self.server.me.id:
+            channel = self.server.get_channel(channel_member_data["channel_id"])
+            if channel_member_data["notify_props"]["mark_unread"] == "all":
+                channel.unmute()
+            else:
+                channel.mute()
+
+    def _handle_channel_updated(self, data, broadcast):
+        channel_data = json.loads(data["channel"])
+        channel = self.server.get_channel(channel_data["id"])
+        channel.update_properties(channel_data)
+
+    def _handle_channel_viewed(self, data, broadcast):
+        channel = self.server.get_channel(data["channel_id"])
+
+        channel.buffer.unread = ""
+        channel.buffer.hotlist = "-1"
+
+        channel.last_read_post_id = channel.last_post_id
+        channel.last_viewed_at = int(time.time() * 1000)
+
+    def _handle_user_added(self, data, broadcast):
+        if data["user_id"] == self.server.me.id:  # we are geing invited
+            self._connect_server_team_channel(broadcast["channel_id"], self.server)
+        else:
+            channel = self.server.get_channel(broadcast["channel_id"])
+            channel.users.add(data["user_id"])
+
+    def _handle_direct_added(self, data, broadcast):
+        self._connect_server_team_channel(broadcast["channel_id"], self.server)
+
+    def _handle_group_added(self, data, broadcast):
+        self._connect_server_team_channel(broadcast["channel_id"], self.server)
+
+    def _handle_new_user(self, data, broadcast):
+        self.server.api.get_user(
+            user_id=data["user_id"],
+            callback=WeeChatCallback(new_user_cb),
+        )
+
+    def _handle_user_removed(self, data, broadcast):
+        if "channel_id" in data:  # when we leave
+            channel = self.server.get_channel(data["channel_id"])
+            user_id = broadcast["user_id"]
+        else:  # when someone else leaves
+            channel = self.server.get_channel(broadcast["channel_id"])
+            user_id = data["user_id"]
+
+        if user_id == self.server.me.id:  # we are leaving the channel
+            channel.unload()
+        else:
+            channel.users.remove(user_id)
+
+    def _handle_added_to_team(self, data, broadcast):
+        # cannot test but probably this event is only triggered on own user
+        self.server.api.get_team(
+            team_id=data["team_id"],
+            callback=WeeChatCallback(connect_server_team_cb),
+        )
+
+    def _handle_leave_team(self, data, broadcast):
+        # cannot test but probably this event is only triggered on own user
+        team = self.server.teams.pop(data["team_id"])
+        team.unload()
+
+    def _handle_status_change(self, data, broadcast):
+        # this event seems only to be triggered on own user
+        try:
+            user_id = data["user_id"]
+            user = self.server.get_user(user_id)
+            user.status = data["status"]
+        except UserNotFoundError:
+            return
+
+        buffer_pointer = weechat.current_buffer()
+        channel = get_channel_from_buffer_pointer(buffer_pointer)
+        channel.users.refresh(user.id)
+
+        user_dm_channel = self.server.get_direct_channel(user.id)
+        user_dm_channel.set_status(user.status)
+
+    def _handle_preferences_changed(self, data, broadcast):
+        prefs = json.loads(data["preferences"])
+
+        for pref in prefs:
+            try:
+                if pref["category"] in ["direct_channel_show", "group_channel_show"]:
+                    if pref["value"] == "false":
+                        if pref["category"] == "direct_channel_show":
+                            channel = self.server.get_direct_channel(pref["name"])
+                        else:
+                            channel = self.server.get_channel(pref["name"])
+                        channel.unload()
+                        self.server.closed_channels[pref["name"]] = channel.id
+                    else:
+                        if pref["category"] == "direct_channel_show":
+                            channel_id = self.server.closed_channels.get(pref["name"])
+                        else:
+                            channel_id = pref["name"]
+                        if channel_id:
+                            self._connect_server_team_channel(channel_id, self.server)
+                        if pref["name"] in self.server.closed_channels:
+                            del self.server.closed_channels[pref["name"]]
+            except ChannelNotFoundError:
+                continue
+
+
+
+
+class ServerChannelBase(ABC):
     def __init__(self, server, **kwargs):
         self.id = kwargs["id"]
-        self.root_id = kwargs["root_id"]
-        self.channel = server.get_channel(kwargs["channel_id"])
-        self.message = kwargs["message"]
-        self.type = kwargs["type"]
-        self.created_at = kwargs["create_at"]
-        self.edited = kwargs["edit_at"] != 0
-        self.thread_root = False
+        self.title = kwargs["header"]
+        self.server = server
+        self.name = self._format_name(kwargs["display_name"], kwargs["name"])
+        self.buffer = None
+        self._posts = {}
+        self._is_loading = False
+        self._is_muted = None
+        self.last_post_id = None
+        self.last_read_post_id = None
+        self.last_viewed_at = 0
+        self.is_unread_marker_set = False
 
-        self.user = server.users[kwargs["user_id"]]
+        # register first before creating buffer as this can fail
+        self._register()
 
-        self.files = {}
-        if "metadata" in kwargs and "files" in kwargs["metadata"]:
-            for file_data in kwargs["metadata"]["files"]:
-                file = File(server, self, **file_data)
-                self.files[file.id] = file
+        self._create_buffer()
 
-        self.reactions = {}
-        if "metadata" in kwargs and "reactions" in kwargs["metadata"]:
-            for reaction_data in kwargs["metadata"]["reactions"]:
-                reaction = Reaction(server, **reaction_data)
-                self.reactions[reaction.id] = reaction
+        self.users = Users(self)
 
-        self.attachments = []
-        if "attachments" in kwargs["props"] and kwargs["props"]["attachments"] is not None:
-            for attachment_data in kwargs["props"]["attachments"]:
-                self.attachments.append(Attachment(**attachment_data))
+        self._is_unloading = False
 
-        self.from_bot = kwargs["props"].get("from_bot", False) or kwargs["props"].get("from_webhook", False)
-        self.username_override = kwargs["props"].get("override_username")
+    @abstractmethod
+    def _register(self):
+        raise NotImplementedError()
 
-    @property
-    def read(self):
-        return self.created_at <= self.channel.last_viewed_at
+    @abstractmethod
+    def _unregister(self):
+        raise NotImplementedError()
 
-    def render_nick(self):
-        prefix_string = weechat.config_string(weechat.config_get("weechat.look.nick_prefix"))
-        prefix_color = weechat.config_string(weechat.config_get("weechat.color.chat_nick_prefix"))
-        prefix = colorize(prefix_string, prefix_color)
+    @abstractmethod
+    def get_post_notify_tag(self, post, root_post):
+        raise NotImplementedError()
 
-        suffix_string = weechat.config_string(weechat.config_get("weechat.look.nick_suffix"))
-        suffix_color = weechat.config_string(weechat.config_get("weechat.color.chat_nick_suffix"))
+    def _create_buffer(self):
+        self.buffer = Buffer(
+            self._format_buffer_name(),
+            {
+                "short_name": self.name,
+                "title": self.title,
+                "nicklist": "1",
+                "input_multiline": "1",
+                "highlight_words": ",".join(self.server.highlight_words),
+            },
+            {
+                "server": self.server.id,
+                "channel": self.id,
+                "type": "channel",
+                "nick": self.server.me.nick,
+                "completion_default_template": "${weechat.completion.default_template}|%(mattermost_emojis)|%(mattermost_mentions)",
+            },
+            callback_input=WeeChatCallback(channel_input_cb),
+        )
+
+    def _update_buffer_name(self):
+        prefix = ""
+        if self._is_loading:
+            prefix += shared.config.look.channel_loading_indicator.value
+
+        color = ""
+        if self._is_muted:
+            color = weechat.color(shared.config.color.channel_muted.value)
+
+        self.buffer.short_name = f"{color}{prefix}{self.name}"
+
+    # expects muted status to be set beforehand to notify loading posts accordingly
+    def load(self):
+        self.set_loading(True)
+
+        # TODO: fix this deferred import used to prevent circular imports
+
+        if self.server.config.history_period_days.value:
+            since = datetime.now() - timedelta(days=self.server.config.history_period_days.value)
+            since = int(since.timestamp() * 1000)
+
+            self.server.api.get_channel_posts(
+                channel_id=self.id,
+                since=since,
+                callback=WeeChatCallback(
+                    hydrate_channel_posts_cb,
+                    [self.id],
+                ),
+            )
+
+        else:
+            self.server.api.get_channel_posts_around_oldest_unread(
+                channel_id=self.id,
+                callback=WeeChatCallback(
+                    hydrate_channel_posts_cb,
+                    [self.id],
+                ),
+            )
+
+        self.server.api.get_channel_members(
+            channel_id=self.id,
+            callback=WeeChatCallback(
+                hydrate_channel_users_cb,
+                [self.id, 0],
+            ),
+        )
+
+    def update_properties(self, channel_data):
+        self.name = self._format_name(channel_data["display_name"], channel_data["name"])
+        self.title = channel_data["header"]
+        self.buffer.short_name = self.name
+        self.buffer.title = self.title
+
+    def _prefix_thread_message(self, message, post_id, root):
+        prefix_format = (
+            shared.config.format.thread_prefix_root.value if root else shared.config.format.thread_prefix.value
+        )
+        prefix_color = shared.config.color.thread_prefix_root.value if root else shared.config.color.thread_prefix.value
+
+        if shared.config.look.thread_prefix_user_color.value:
+            try:
+                prefix_color = self._posts[post_id].user.color
+            except KeyError:
+                prefix_color = "default"
+
+        suffix_string = shared.config.look.thread_prefix_suffix.value
+        suffix_color = shared.config.color.thread_prefix_suffix.value
         suffix = colorize(suffix_string, suffix_color)
 
-        nick = self.username_override or self.user.nick
-        nick = colorize(nick, self.user.color)
+        prefix = prefix_format.format(post_id[:3])
+        prefix_empty = f"{' ' * len(prefix)} {suffix} "
+        prefix = colorize(prefix, prefix_color)
+        prefix_full = f"{prefix} {suffix} "
 
-        if self.from_bot:
-            nick += colorize(config.get_value("look", "bot_suffix"), config.get_value("color", "bot_suffix"))
+        lines = message.split("\n")
+        lines = [f"{prefix_full}{lines[0]}"] + [f"{prefix_empty}{line}" for line in lines[1:]]
 
-        return "{}{}{}".format(prefix, nick, suffix)
+        return "\n".join(lines)
 
-    # we assume lines_count is big enough to contains the files and attachments lines
-    # it is only used when editing a post and those items can't be modified
-    # so there should at least be space for them from the initial write
-    def render_message(self, lines_count=None):
-        # remove tabs to prevent display issue on multiline messages
-        # where 2 tabs at the beginning of a line results in no alignment
-        tab_width = weechat.config_integer(weechat.config_get("weechat.look.tab_width"))
-        main_text = self.message.replace("\t", " " * tab_width)
+    def find_post_id_from_prefix(self, post_id_prefix):
+        newest = None
+        for i, post in self._posts.items():
+            if i.startswith(post_id_prefix):
+                if newest is None or post.created_at > newest.created_at:
+                    newest = post
 
-        main_text = main_text.strip('\n')
-        main_text = format_markdown_links(main_text)
+        if newest is None:
+            return None
 
-        attachments_text = "\n\n".join([ a.render() for a in self.attachments ])
-        files_text = "\n".join([ f.render() for f in self.files.values() ])
+        return newest.id
 
-        if lines_count:
-            main_text_lines_count = lines_count
-            main_text_lines_count -= len(attachments_text.split("\n")) if attachments_text else 0
-            main_text_lines_count -= len(files_text.split("\n")) if files_text else 0
-            main_text_lines_count -= 1 if attachments_text and main_text else 0 # extra empty line separator
+    def get_post(self, post_id):
+        try:
+            return self._posts[post_id]
+        except KeyError as e:
+            raise PostNotFoundError(post_id) from e
 
-            lines = main_text.split("\n") if main_text else []
-            if len(lines) > main_text_lines_count:
-                # new message is longer, truncate from max line
-                lines = lines[0: main_text_lines_count]
-                lines[-1] += " {}".format(colorize(config.get_value("look", "truncated_suffix"), config.get_value("color", "truncated_suffix")))
-            elif len(lines) < main_text_lines_count:
-                # new message is shorter, just add blank lines to keep files tags on the same line
-                lines += [""] * (main_text_lines_count - len(lines))
-            main_text = "\n".join(lines)
+    def register_post(self, post):
+        if post.id in self._posts:
+            post.edit_from(self._posts[post.id])
 
-        if self.edited and main_text:
-            main_text += " {}".format(colorize(config.get_value("look", "edited_suffix"), config.get_value("color", "edited_suffix")))
+        self._posts[post.id] = post
 
-        full_text = main_text
-        full_text += "\n\n" if attachments_text and full_text else ""
-        full_text += attachments_text
-        full_text += "\n" if files_text and full_text else ""
-        full_text += files_text
+    def remove_post(self, post_id):
+        del self._posts[post_id]
 
-        if self.edited and not main_text:
-            full_text += " {}".format(colorize(config.get_value("look", "edited_suffix"), config.get_value("color", "edited_suffix")))
+        message = colorize(shared.config.look.deleted_suffix.value, shared.config.color.deleted.value)
 
-        return format_style(full_text)
+        self.buffer.update_last_line_matching_tag(
+            f"post_id_{post_id}",
+            {"message": message, "tags_array": ""},
+        )
 
-    def add_reaction(self, reaction):
-        self.reactions[reaction.id] = reaction
+    def update_post(self, post_id):
+        post = self._posts[post_id]
 
-    def remove_reaction(self, reaction):
-        del self.reactions[reaction.id]
+        message = post.render_message()
 
-    def render_reactions(self):
-        if not self.reactions:
-            return ""
+        if post.root_id:
+            message = self._prefix_thread_message(message, post.root_id, root=False)
+        elif post.thread_root:
+            message = self._prefix_thread_message(message, post.id, root=True)
 
-        my_username = self.channel.server.me.username
+        self.buffer.update_last_line_matching_tag(
+            f"post_id_{post.id}",
+            {"message": message},
+        )
 
-        reactions_string = []
+    def write_post(self, post_id):
+        if self._is_loading:
+            # the post will get automatically written later when the loading is over
+            return
 
-        if config.get_value("look", "reaction_group"):
-            reactions_groups = {}
-            for r in self.reactions.values():
-                if r.emoji_name in reactions_groups:
-                    reactions_groups[r.emoji_name].append(r.user)
-                else:
-                    reactions_groups[r.emoji_name] = [ r.user ]
+        post = self._posts[post_id]
 
-            for name, users in reactions_groups.items():
-                colorized_name = colorize(name, config.get_value("color", "reaction"))
-                for u in users:
-                    if u.username == my_username:
-                        colorized_name = colorize(name, config.get_value("color", "reaction_own"))
-                        break
+        tags = [f"post_id_{post.id}"]
 
-                if config.get_value("look", "reaction_nick_show"):
-                    users_string = []
-                    for u in users:
-                        user_string = u.nick
-                        if config.get_value("look", "reaction_nick_colorize"):
-                            user_string = colorize(user_string, u.color)
-                        users_string.append(user_string)
+        root_post = self._posts.get(post.root_id)
+        if root_post:
+            root_post.thread_root = True
+            self.update_post(root_post.id)
 
-                    reaction_string = ":{}:({})".format(colorized_name, ",".join(users_string))
-                else:
-                    reaction_string = ":{}:{}".format(colorized_name, len(users))
-
-                reactions_string.append(reaction_string)
-
+        if post.read:
+            tags.append("notify_none")
         else:
-            for r in self.reactions.values():
-                if r.user.username == my_username:
-                    colorized_name = colorize(r.emoji_name, config.get_value("color", "reaction_own"))
-                else:
-                    colorized_name = colorize(r.emoji_name, config.get_value("color", "reaction"))
+            tags.append(self.get_post_notify_tag(post, root_post))
 
-                if config.get_value("look", "reaction_nick_show"):
-                    user_string = u.nick
-                    if config.get_value("look", "reaction_nick_colorize"):
-                        user_string = colorize(user_string, r.user.color)
+        if post.user.is_me:
+            tags.append("no_highlight")
 
-                    reaction_string = ":{}:({})".format(colorized_name, user_string)
-                else:
-                    reaction_string = ":{}:".format(colorized_name)
+        if post.created_at <= self.last_viewed_at:
+            # Prevent the duplication of messages in log
+            # This is not perfect as it doesn't prevent the duplication of new messages
+            # that are not read when the plugin is unloaded
+            tags.append("no_log")
 
-                reactions_string.append(reaction_string)
+        prefix = f"{post.render_nick()}\t"
+        if post.type in ["system_join_channel", "system_join_team"]:
+            prefix = weechat.prefix("join")
+        elif post.type in ["system_leave_channel", "system_leave_team"]:
+            prefix = weechat.prefix("quit")
 
-        return " [{}]".format(" ".join(reactions_string))
+        message = post.render_message()
+        if post.root_id:
+            message = self._prefix_thread_message(message, post.root_id, root=False)
 
-    def open(self):
-        if hasattr(self.channel, 'team'):
-            team_name = self.channel.team.name
-        else:
-            team_name = list(self.channel.server.teams.values())[0].name
+        date = int(post.created_at / 1000)
 
-        url = self.channel.server.url + "/{}/pl/{}".format(team_name, self.id)
-        weechat.hook_process('xdg-open "{}"'.format(url), 0, "", "")
+        self.buffer.print(f"{prefix}{message}", date, tags)
 
-class Reaction:
+        post.written_to_buffer = True
+
+        self.last_post_id = post.id
+
+    def _write_posts(self):
+        posts = [post for post in self._posts.values() if not post.written_to_buffer]
+        posts = sorted(posts, key=lambda post: post.created_at)
+        for post in posts:
+            self.write_post(post.id)
+
+    def mark_as_read(self):
+        if self.last_post_id and self.last_post_id == self.last_read_post_id:  # prevent spamming on buffer switch
+            return
+
+        self.server.api.post_channel_view(
+            channel_id=self.id,
+        )
+
+    def set_loading(self, loading):
+        self._is_loading = loading
+        self._update_buffer_name()
+
+        if not loading:
+            self._write_posts()
+
+    def is_loading(self):
+        return self._is_loading
+
+    def mute(self):
+        self._is_muted = True
+        self._update_buffer_name()
+
+        self.buffer.notify = "1"  # highlight only
+
+    def unmute(self):
+        self._is_muted = False
+        self._update_buffer_name()
+
+        # using "/buffer notify reset" doesn't seem to do the trick
+        buffer_full_name = self.buffer.full_name
+        self.buffer.run_command(f"/mute /unset weechat.notify.{buffer_full_name}")
+
+    def _format_buffer_name(self):
+        parent_buffer_name = self.server.buffer.name
+        # use "!" character so that the buffer gets sorted just after the server buffer and before all teams buffers
+        return f"{parent_buffer_name[:-1]}.!.{self.name}"
+
+    def _format_name(self, display_name, name):
+        try:
+            final_name = getattr(shared.config.channel_name_override, name).value
+        except AttributeError:
+            final_name = display_name
+
+        type_name = self.__class__.__name__.replace("Channel", "").lower()
+        prefix = getattr(shared.config.look, f"channel_prefix_{type_name}").value
+
+        return f"{prefix}{final_name}"
+
+    def unload(self):
+        if self._is_unloading:
+            return
+        self._is_unloading = True
+
+        self.buffer.unload()
+
+        self._unregister()
+
+
+def channel_input_cb(data, buffer_pointer, input_data):
+    channel = get_channel_from_buffer_pointer(buffer_pointer)
+
+    channel.server.api.post_post(
+        post={
+            "channel_id": channel.id,
+            "message": input_data,
+        },
+    )
+
+    return weechat.WEECHAT_RC_OK
+
+
+class HiddenChannelError(Exception):
+    def __init__(self):
+        super().__init__("This channel is hidden")
+
+
+class InvalidChannelTypeError(Exception):
+    def __init__(self, channel_id, channel_type):
+        super().__init__(f"Channel type '{channel_type}' ({channel_id}) is invalid")
+
+
+def create_channel(data, server):
+    try:
+        match data["type"]:
+            case DirectChannel.TYPE_API_ID:
+                return DirectChannel(server, **data)
+            case GroupChannel.TYPE_API_ID:
+                return GroupChannel(server, **data)
+            case PrivateChannel.TYPE_API_ID:
+                team = server.teams[data["team_id"]]
+                return PrivateChannel(team, **data)
+            case PublicChannel.TYPE_API_ID:
+                team = server.teams[data["team_id"]]
+                return PublicChannel(team, **data)
+            case _:
+                raise InvalidChannelTypeError(data["id"], data["type"])
+
+    except (ClosedChannelError, DeletedUserError, UserNotFoundError) as e:
+        raise HiddenChannelError from e
+
+
+
+
+class ClosedChannelError(Exception):
+    def __init__(self, channel_id, channel_name):
+        super().__init__(f"Channel {channel_name} ({channel_id}) is closed")
+
+
+class DeletedUserError(Exception):
+    def __init__(self, user_id, username):
+        super().__init__(f"User {username} ({user_id}) is deleted")
+
+
+class DirectChannel(ServerChannelBase):
+    TYPE_API_ID = "D"
+
     def __init__(self, server, **kwargs):
-        self.user = server.users[kwargs["user_id"]]
-        self.emoji_name = kwargs["emoji_name"]
-        self.id = "{}_{}".format(self.user, self.emoji_name)
+        match = re.match(r"(\w+)__(\w+)", kwargs["name"])
+        user = server.get_user(match.group(1))
+        if user.is_me:
+            user = server.get_user(match.group(2))
+
+        if user.id in server.closed_channels:
+            server.closed_channels[user.id] = kwargs["id"]
+            raise ClosedChannelError(kwargs["id"], kwargs["name"])
+
+        if user.deleted:
+            raise DeletedUserError(user.id, user.username)
+
+        self.user = user
+        super().__init__(server, **kwargs)
+        self._status = None
+
+    def _register(self):
+        self.server.register_channel(self)
+
+    def _unregister(self):
+        self.server.unregister_channel(self.id)
+
+    def get_post_notify_tag(self, post, root_post):
+        return "notify_private"
+
+    def set_status(self, status):
+        self._status = status
+        self._update_buffer_name()
+
+    def _update_buffer_name(self):
+        prefix = ""
+        if self._is_loading:
+            prefix += shared.config.look.channel_loading_indicator.value
+
+        try:
+            prefix += getattr(shared.config.look, f"channel_prefix_direct_{self._status}").value
+        except AttributeError:
+            prefix += "?"
+
+        color = ""
+        if self._is_muted:
+            color = weechat.color(shared.config.color.channel_muted.value)
+        if self._status != "online" and shared.config.look.buflist_color_away_nick.value:
+            color += weechat.color(f"|{shared.config.color.nicklist_away.value}")
+
+        self.buffer.short_name = f"{color}{prefix}{self.name}"
+
+    def _format_name(self, display_name, name):
+        return self.user.nick
+
+
+class GroupChannel(ServerChannelBase):
+    TYPE_API_ID = "G"
+
+    def __init__(self, server, **kwargs):
+        if kwargs["id"] in server.closed_channels:
+            raise ClosedChannelError(kwargs["id"], kwargs["name"])
+
+        super().__init__(server, **kwargs)
+
+    def _register(self):
+        self.server.register_channel(self)
+
+    def _unregister(self):
+        self.server.unregister_channel(self.id)
+
+    def get_post_notify_tag(self, post, root_post):
+        if root_post and root_post.user.is_me and root_post.user != post.user:
+            # if somebody in the group (not us) reply to our post
+            return "notify_highlight"
+
+        return "notify_private"
+
+
+class TeamChannelBase(ServerChannelBase):
+    def __init__(self, team, **kwargs):
+        self.team = team
+        super().__init__(team.server, **kwargs)
+
+    def _register(self):
+        self.team.register_channel(self)
+
+    def _unregister(self):
+        self.team.unregister_channel(self.id)
+
+    def get_post_notify_tag(self, post, root_post):
+        if root_post and root_post.user.is_me and root_post.user != post.user:
+            # if somebody in the channel (not us) reply to our post
+            return "notify_highlight"
+
+        return "notify_message"
+
+    def _format_buffer_name(self):
+        parent_buffer_name = self.team.buffer.name
+        return f"{parent_buffer_name[:-1]}.{self.name}"
+
+
+class PrivateChannel(TeamChannelBase):
+    TYPE_API_ID = "P"
+
+
+class PublicChannel(TeamChannelBase):
+    TYPE_API_ID = "O"  # ordinary
+
+NICK_GROUPS = {
+    "online": "0|Online",
+    "away": "1|Away",
+    "dnd": "2|Do not disturb",
+    "offline": "3|Offline",
+    "ooo": "4|Out of office",
+    "unknown": "9|Unknown",
+}
+
+
+class Users:
+    def __init__(self, channel):
+        self.channel = channel
+        self.users = {}
+        self._nicklist = WeeChatNicklist(self.channel.buffer)
+
+    def __iter__(self):
+        yield from self.users.values()
+
+    def add(self, user_id):
+        try:
+            user = self.channel.server.get_user(user_id)
+        except UserNotFoundError:
+            return
+
+        if user.deleted:
+            return
+
+        self.users[user_id] = user
+
+        self._add_to_nicklist(user)
+
+    def remove(self, user_id):
+        try:
+            user = self.users.pop(user_id)
+        except KeyError:
+            return
+
+        self._remove_from_nicklist(user)
+
+    def get(self, user_id):
+        return self.users.get(user_id, None)
+
+    def refresh(self, user_id=None):
+        if user_id:
+            self._refresh_user(user_id)
+        else:
+            for inner_user_id in self.users:
+                self._refresh_user(inner_user_id)
+
+        self._nicklist.remove_empty_groups()
+
+    def _add_to_nicklist(self, user):
+        group = self._get_nick_group(user.status)
+        color = ""
+
+        if shared.config.look.color_nicks_in_nicklist.value:
+            if user.status == "online":
+                color = user.color
+            else:
+                color = shared.config.color.nicklist_away.value
+
+        self._nicklist.add_nick(group, user.nick, color)
+
+    def _remove_from_nicklist(self, user):
+        self._nicklist.remove_nick(user.nick)
+
+    def _refresh_user(self, user_id):
+        try:
+            user = self.users[user_id]
+        except KeyError:
+            return
+
+        self._remove_from_nicklist(user)
+        self._add_to_nicklist(user)
+
+    def _get_nick_group(self, status):
+        try:
+            name = NICK_GROUPS[status]
+        except KeyError:
+            name = NICK_GROUPS["unknown"]
+
+        group = self._nicklist.get_group(name)
+        if not group:
+            group = self._nicklist.create_group(name, "weechat.color.nicklist_group")
+
+        return group
+
+
+class Config:
+    def __init__(self):
+        self._config_file = WeeChatConfigFile("wee_most")
+
+        self.look = ConfigSectionLook(self._config_file)
+        self.format = ConfigSectionFormat(self._config_file)
+        self.color = ConfigSectionColor(self._config_file)
+        self.file = ConfigSectionFile(self._config_file)
+        self.server = ConfigSectionServer(self._config_file)
+        self.channel_name_override = ConfigSectionChannelNameOverride(self._config_file)
+
+    def load(self):
+        self._config_file.load()
+
+
+
+def config_change_server_buffer_cb():
+    # need to unmerge all before (maybe) merging again
+    # directly covers the "independent" value
+    for server in shared.servers.values():
+        if not server.is_connected():
+            continue
+
+        server.buffer.unmerge()
+        for team in server.teams.values():
+            team.buffer.unmerge()
+
+    buffer_to_merge_with = get_buffer_to_merge_with()
+
+    if buffer_to_merge_with:
+        for server in shared.servers.values():
+            if not server.is_connected():
+                continue
+
+            server.buffer.merge_with(buffer_to_merge_with)
+            for team in server.teams.values():
+                team.buffer.merge_with(buffer_to_merge_with)
+
+    return weechat.WEECHAT_RC_OK
+
+
+class ConfigSectionBase:
+    section: WeeChatConfigSection
+
+    def __init__(self, config_file, name, callback_read_option=None):
+        self._section = WeeChatConfigSection(
+            config_file,
+            name,
+            callback_read_option=callback_read_option,
+        )
+
+    def add_option(
+        self,
+        name,
+        type,
+        description,
+        default_value,
+        string_values=(),
+        min_value=None,
+        max_value=None,
+        inherit=None,
+        eval_expr=False,
+        callback_change=None,
+    ):
+        setattr(
+            self,
+            name,
+            WeeChatConfigOption(
+                name,
+                type,
+                self._section,
+                description,
+                default_value,
+                string_values,
+                min_value=min_value,
+                max_value=max_value,
+                inherit=inherit,
+                eval_expr=eval_expr,
+                callback_change=callback_change,
+            ),
+        )
+
+    def add_global_option(self, name, type, full_name):
+        setattr(
+            self,
+            name,
+            WeeChatConfigOptionGlobal(
+                full_name,
+                type,
+            ),
+        )
+
+
+
+
+class ConfigSectionChannelNameOverride(ConfigSectionBase):
+    def __init__(self, config_file):
+        super().__init__(
+            config_file,
+            "channel_name_override",
+            callback_read_option=WeeChatCallback(read_channel_name_override_option_cb),
+        )
+
+
+def read_channel_name_override_option_cb(data, config_file, section, option_name, value):
+    if not re.match(r"^[a-z0-9]+$", option_name):
+        return weechat.WEECHAT_CONFIG_OPTION_SET_ERROR
+
+    shared.config.channel_name_override.add_option(
+        option_name,
+        "string",
+        "",
+        value,
+    )
+
+    return weechat.WEECHAT_CONFIG_OPTION_SET_OK_CHANGED
+
+
+class ConfigSectionColor(ConfigSectionBase):
+    def __init__(self, config_file):
+        super().__init__(config_file, "color")
+
+        self.add_option(
+            "attachment_field",
+            "color",
+            "Color for the message attachment fields",
+            "default",
+        )
+        self.add_option(
+            "attachment_title",
+            "color",
+            "Color for the message attachment title",
+            "*default",
+        )
+        self.add_option(
+            "bot_suffix",
+            "color",
+            "Color for the message nick suffix when it is a bot",
+            "darkgray",
+        )
+        self.add_option(
+            "channel_muted",
+            "color",
+            "Color for the muted channels in the buflist",
+            "darkgray",
+        )
+        self.add_option(
+            "deleted",
+            "color",
+            "Color for deleted messages",
+            "red",
+        )
+        self.add_option(
+            "edited_suffix",
+            "color",
+            "Color for edited suffix on edited posts",
+            "magenta",
+        )
+        self.add_option(
+            "files_downloaded_suffix",
+            "color",
+            "Color for the suffix of downloaded files",
+            "green",
+        )
+        self.add_option(
+            "file_name",
+            "color",
+            "Color for the name part of a file",
+            "*default",
+        )
+        self.add_option(
+            "file_url",
+            "color",
+            "Color for the URL part of a file",
+            "default",
+        )
+        self.add_option(
+            "reaction",
+            "color",
+            "Color for the messages reactions",
+            "darkgray",
+        )
+        self.add_option(
+            "reaction_own",
+            "color",
+            "Color for the messages reactions you have added",
+            "gray",
+        )
+        self.add_option(
+            "reference_link",
+            "color",
+            "Color for the reference-style links",
+            "/gray",
+        )
+        self.add_option(
+            "thread_prefix",
+            "color",
+            "Color for the thread prefix of a post (see also wee_most.look.thread_prefix_user_color)",
+            "blue",
+        )
+        self.add_option(
+            "thread_prefix_root",
+            "color",
+            "Color for the thread prefix of a root post (see also wee_most.look.thread_prefix_user_color)",
+            "blue",
+        )
+        self.add_option(
+            "thread_prefix_suffix",
+            "color",
+            "Color for the thread prefix suffix, if empty uses value from weechat.color.chat_prefix_suffix",
+            None,
+            inherit="weechat.color.chat_prefix_suffix",
+        )
+
+        self.add_global_option(
+            "chat_nick_prefix",
+            "color",
+            "weechat.color.chat_nick_prefix",
+        )
+        self.add_global_option(
+            "chat_nick_self",
+            "color",
+            "weechat.color.chat_nick_self",
+        )
+        self.add_global_option(
+            "chat_nick_suffix",
+            "color",
+            "weechat.color.chat_nick_suffix",
+        )
+        self.add_global_option(
+            "nicklist_away",
+            "color",
+            "weechat.color.nicklist_away",
+        )
+
+
+
+class ConfigSectionFile(ConfigSectionBase):
+    def __init__(self, config_file):
+        super().__init__(config_file, "file")
+
+        download_dir = os.environ.get("XDG_DOWNLOAD_DIR", "~/Downloads")
+        self.add_option(
+            "download_location",
+            "string",
+            "Location for storing downloaded files",
+            f"{download_dir}/wee_most",
+        )
+
+
+class ConfigSectionFormat(ConfigSectionBase):
+    def __init__(self, config_file):
+        super().__init__(config_file, "format")
+
+        self.add_option(
+            "file_name",
+            "string",
+            "Format for the display of a file name, {} is replaced by name",
+            "[{}]",
+        )
+        self.add_option(
+            "file_url",
+            "string",
+            "Format for the display of a file URL, {} is replaced by URL",
+            "({})",
+        )
+        self.add_option(
+            "thread_prefix",
+            "string",
+            "Format for the thread prefix of a post, {} is replaced by id",
+            " {} ",
+        )
+        self.add_option(
+            "thread_prefix_root",
+            "string",
+            "Format for the thread prefix of a root post, {} is replaced by id",
+            "[{}]",
+        )
+
+
+class ConfigSectionLook(ConfigSectionBase):
+    def __init__(self, config_file):
+        super().__init__(config_file, "look")
+
+        self.add_option(
+            "bot_suffix",
+            "string",
+            "The suffix for the message nick when it is a bot",
+            " [BOT]",
+        )
+        self.add_option(
+            "buflist_color_away_nick",
+            "boolean",
+            "Use nicklist_away color for direct channels name in buflist if user is not online",
+            "on",
+        )
+        self.add_option(
+            "channel_loading_indicator",
+            "string",
+            "Indicator for channels being loaded with content",
+            "…",
+        )
+        self.add_option(
+            "channel_prefix_direct_away",
+            "string",
+            'The prefix of buffer names for direct channels if user status is "away"',
+            "-",
+        )
+        self.add_option(
+            "channel_prefix_direct_dnd",
+            "string",
+            'The prefix of buffer names for direct channels if user status is "do not disturb"',
+            "@",
+        )
+        self.add_option(
+            "channel_prefix_direct_offline",
+            "string",
+            'The prefix of buffer names for direct channels if user status is "offline"',
+            " ",
+        )
+        self.add_option(
+            "channel_prefix_direct_online",
+            "string",
+            'The prefix of buffer names for direct channels if user status is "online"',
+            "+",
+        )
+        self.add_option(
+            "channel_prefix_direct_ooo",
+            "string",
+            'The prefix of buffer names for direct channels if user status is "out of office"',
+            "_",
+        )
+        self.add_option(
+            "channel_prefix_group",
+            "string",
+            "The prefix of buffer names for group channels",
+            "&",
+        )
+        self.add_option(
+            "channel_prefix_private",
+            "string",
+            "The prefix of buffer names for private channels",
+            "%",
+        )
+        self.add_option(
+            "channel_prefix_public",
+            "string",
+            "The prefix of buffer names for public channels",
+            "#",
+        )
+        self.add_option(
+            "color_nicks_in_nicklist",
+            "boolean",
+            "use nick color in nicklist, if empty uses value from irc.look.color_nicks_in_nicklist",
+            None,
+            inherit="irc.look.color_nicks_in_nicklist",
+        )
+        self.add_option(
+            "deleted_suffix",
+            "string",
+            "The suffix for deleted posts",
+            "(deleted)",
+        )
+        self.add_option(
+            "edited_suffix",
+            "string",
+            "The suffix for edited posts",
+            "(edited)",
+        )
+        self.add_option(
+            "files_downloaded_suffix",
+            "string",
+            "The suffix for downloaded files",
+            "(downloaded)",
+        )
+        self.add_option(
+            "nick_full_name",
+            "boolean",
+            "Use full name instead of username as nick",
+            "off",
+        )
+        self.add_option(
+            "reaction_as",
+            "enum",
+            "Display reaction as: emoji (😄), name (:smile:), both (:smile:😄)",
+            "name",
+            string_values=("emoji", "name", "both"),
+        )
+        self.add_option(
+            "reaction_group",
+            "boolean",
+            "Group reactions by emoji",
+            "on",
+        )
+        self.add_option(
+            "reaction_nick_colorize",
+            "boolean",
+            "Colorize the reaction nick with the user color",
+            "on",
+        )
+        self.add_option(
+            "reaction_nick_show",
+            "boolean",
+            "Display the nick of the user(s) alongside the reaction",
+            "off",
+        )
+        self.add_option(
+            "render_emoji_as",
+            "enum",
+            "Render post emoji as: emoji (😄), name (:smile:), both (:smile:😄)",
+            "name",
+            string_values=("emoji", "name", "both"),
+        )
+        self.add_option(
+            "server_buffer",
+            "enum",
+            "merge server buffers, if empty uses value from irc.look.server_buffer",
+            None,
+            inherit="irc.look.server_buffer",
+            string_values=("merge_with_core", "merge_without_core", "independent"),
+            callback_change=WeeChatCallback(config_change_server_buffer_cb),
+        )
+        self.add_option(
+            "thread_prefix_suffix",
+            "string",
+            "String displayed after the thread prefix, if empty uses value from weechat.look.prefix_suffix",
+            None,
+            inherit="weechat.look.prefix_suffix",
+        )
+        self.add_option(
+            "thread_prefix_user_color",
+            "boolean",
+            "Use root post user color for the thread prefix",
+            "",
+        )
+
+        self.add_global_option(
+            "nick_prefix",
+            "string",
+            "weechat.look.nick_prefix",
+        )
+        self.add_global_option(
+            "nick_suffix",
+            "string",
+            "weechat.look.nick_suffix",
+        )
+        self.add_global_option(
+            "tab_width",
+            "integer",
+            "weechat.look.tab_width",
+        )
+
+
+
+class ConfigSectionServer(ConfigSectionBase):
+    def __init__(self, config_file):
+        super().__init__(
+            config_file,
+            "server",
+            callback_read_option=WeeChatCallback(read_server_option_cb),
+        )
+
+    def create_server_config(self, id):
+        return ConfigSubSectionServer(self._section, id)
+
+
+class ConfigSubSectionServer:
+    def __init__(self, section, id):
+        self._section = section
+        self._id = id
+
+        self._add_option(
+            "autoconnect",
+            "boolean",
+            f"Automatically connect to {self._id} at start",
+            "off",
+        )
+        self._add_option(
+            "command_2fa",
+            "string",
+            f"Shell command to retrieve the 2FA token of {self._id} server",
+            "",
+        )
+        self._add_option(
+            "password",
+            "string",
+            f"Password for authentication to {self._id} server",
+            "",
+            # used mostly for evaluation of ${sec.data.name}
+            eval_expr=True,
+        )
+        self._add_option(
+            "url",
+            "string",
+            f"URL of {self._id} server",
+            "",
+        )
+        self._add_option(
+            "username",
+            "string",
+            f"Username for authentication to {self._id} server",
+            "",
+        )
+        self._add_option(
+            "history_period_days",
+            "integer",
+            f"Period in days to load initially for {self._id} server's channels (if empty load since around oldest unread post)",
+            None,
+        )
+
+    def _add_option(self, name, type, description, default_value, eval_expr=False):
+        setattr(
+            self,
+            name,
+            WeeChatConfigOption(
+                f"{self._id}.{name}",
+                type,
+                self._section,
+                description,
+                default_value,
+                eval_expr=eval_expr,
+            ),
+        )
+
+
+def read_server_option_cb(data, config_file, section, option_name, value):
+    option_split = option_name.split(".", maxsplit=1)
+    if len(option_split) < 2:
+        return weechat.WEECHAT_CONFIG_OPTION_SET_ERROR
+
+    server_id, name = option_split
+    if not server_id or not name:
+        return weechat.WEECHAT_CONFIG_OPTION_SET_ERROR
+
+    if server_id not in shared.servers:
+        # create a server with default configs on first encounter
+        shared.servers[server_id] = Server(server_id)
+
+    try:
+        option = getattr(shared.servers[server_id].config, name)
+    except AttributeError:
+        return weechat.WEECHAT_CONFIG_OPTION_SET_OPTION_NOT_FOUND
+
+    return option.set_value(value)
+
+
+
+
+@dataclass
+class Command:
+    name: str
+    args: str
+    description: str
+    completion: str = ""
+
+
+commands = []
+
+
+def weechat_command(
+    args: str = "",
+    completion: str = "",
+):
+
+    def wrapper(f):
+        name = f.__name__.removeprefix("command_").replace("_", " ")
+        expected_args_count = len(re.findall(r"<[a-z0-9-]+>", args))
+        fnames = f.__code__.co_varnames
+        mattermost_channel_required = len(fnames) > 1 and fnames[1] == "channel"
+        mattermost_post_required = mattermost_channel_required and len(fnames) > 2 and fnames[2] == "post"
+
+        @wraps(f)
+        def wrapped(buffer_pointer, args):
+            if mattermost_channel_required:
+                channel = get_channel_from_buffer_pointer(buffer_pointer)
+
+                if not channel:
+                    write_command_error(
+                        "Command must be executed on a Mattermost channel buffer", command=name, args=args
+                    )
+                    return weechat.WEECHAT_RC_ERROR
+
+            if len(args.split(None, expected_args_count - 1)) != expected_args_count:
+                write_command_error("Error with command", command=name, args=args)
+                return weechat.WEECHAT_RC_ERROR
+
+            if mattermost_post_required:
+                post_id, _, args = args.partition(" ")
+                try:
+                    post = channel.get_post(post_id)
+                except PostNotFoundError:
+                    write_command_error(f'Cannot find post id "{post_id}"')
+                    return weechat.WEECHAT_RC_ERROR
+
+            if mattermost_post_required:
+                err = f(args, channel, post)
+            elif mattermost_channel_required:
+                err = f(args, channel)
+            else:
+                err = f(args)
+
+            if err:
+                write_command_error(err)
+                return weechat.WEECHAT_RC_ERROR
+
+            return weechat.WEECHAT_RC_OK
+
+        description = f.__doc__
+        commands.append(Command(name, args, description, completion))
+
+        return wrapped
+
+    return wrapper
+
+
+@weechat_command(
+    args="<server-id>",
+)
+def command_server_add(args):
+    "add a server"
+
+    server_id = args
+    shared.servers[server_id] = Server(server_id)
+
+    shared.core_buffer.print(f'Server "{server_id}" added. You should now configure it.')
+    shared.core_buffer.print(f"/set wee_most.server.{server_id}.*")
+
+
+@weechat_command(
+    args="<server-id>",
+    completion="%(mattermost_server_ids)",
+)
+def command_server_connect(args):
+    "connect to a server"
+
+    server_id = args
+
+    try:
+        server = shared.servers[server_id]
+    except KeyError:
+        return f"Server {server_id} does not exist"
+
+    server.connect()
+
+
+@weechat_command(
+    args="<server-id>",
+    completion="%(mattermost_server_ids)",
+)
+def command_server_disconnect(args):
+    "disconnect from a server"
+
+    server_id = args
+
+    try:
+        server = shared.servers[server_id]
+    except KeyError:
+        return f"Server {server_id} does not exist"
+
+    server.disconnect()
+
+
+@weechat_command(
+    args="<mattermost-command>",
+    completion="%(mattermost_slash_commands)",
+)
+def command_slash(args, channel):
+    "send a plain slash command"
+
+    if hasattr(channel, "team"):
+        team_id = channel.team.id
+    else:
+        team_id = next(iter(channel.server.teams.keys()))
+
+    channel.server.api.post_command(
+        team_id=team_id,
+        channel_id=channel.id,
+        command=f"/{args}",
+    )
+
+
+@weechat_command(
+    args="<post-id-prefix> <message>",
+)
+def command_post_reply(args, channel):
+    "reply to a post"
+
+    post_id_prefix, _, message = args.partition(" ")
+
+    post_id = channel.find_post_id_from_prefix(post_id_prefix)
+
+    try:
+        post = channel.get_post(post_id)
+    except PostNotFoundError:
+        return f'Cannot find post id "{post_id}"'
+
+    channel.server.api.post_post(
+        post={
+            "channel_id": channel.id,
+            "message": message,
+            "root_id": post.root_id or post.id,
+        },
+    )
+
+
+@weechat_command(
+    args="<post-id>",
+)
+def command_post_reaction_toggle_nicks(args, channel, post):
+    "toggle the display of reaction nicks on a post"
+
+    post.toggle_reaction_nicks()
+    post.channel.update_post(post.id)
+
+
+@weechat_command(
+    args="<post-id> <emoji-name>",
+    completion="%(mattermost_emojis)",
+)
+def command_post_reaction_add(args, channel, post):
+    "react to a post"
+
+    emoji_name = args
+
+    channel.server.api.post_reaction(
+        emoji_name=emoji_name,
+        post_id=post.id,
+    )
+
+
+@weechat_command(
+    args="<post-id> <emoji-name>",
+    completion="%(mattermost_emojis)",
+)
+def command_post_reaction_toggle(args, channel, post):
+    "toggle a reaction on a post"
+
+    emoji_name = args
+
+    has_reaction = False
+    for r in post.get_my_reactions():
+        if r.emoji_name == emoji_name.strip(":"):
+            has_reaction = True
+            break
+
+    if has_reaction:
+        channel.server.api.delete_reaction(
+            emoji_name=emoji_name,
+            post_id=post.id,
+        )
+    else:
+        channel.server.api.post_reaction(
+            emoji_name=emoji_name,
+            post_id=post.id,
+        )
+
+
+@weechat_command(
+    args="<post-id> <emoji-name>",
+    completion="%(mattermost_emojis)",
+)
+def command_post_reaction_delete(args, channel, post):
+    "remove a reaction to a post"
+
+    emoji_name = args
+
+    channel.server.api.delete_reaction(
+        emoji_name=emoji_name,
+        post_id=post.id,
+    )
+
+
+@weechat_command(
+    args="<post-id>",
+)
+def command_post_reaction_delete_all(args, channel, post):
+    "remove a reaction to a post"
+
+    for r in post.get_my_reactions():
+        channel.server.api.delete_reaction(
+            emoji_name=r.emoji_name,
+            post_id=post.id,
+        )
+
+
+@weechat_command(
+    args="<post-id>",
+)
+def command_post_delete(args, channel, post):
+    "delete a post"
+
+    channel.server.api.delete_post(
+        post_id=post.id,
+    )
+
+
+def mattermost_command_cb(data, buffer, args):
+    cmd_parts = []
+    valid_cmd = None
+    max_depth = 4
+
+    for part in re.finditer("[^ ]+", args):
+        if max_depth == 0:
+            break
+        max_depth -= 1
+
+        cmd_parts.append(part.group(0))
+        if f"command_{'_'.join(cmd_parts)}" in globals():
+            valid_cmd = (f"command_{'_'.join(cmd_parts)}", args[part.end(0) :].strip())
+
+    if not valid_cmd:
+        write_command_error("Invalid command", full_command=args)
+        return weechat.WEECHAT_RC_ERROR
+
+    return globals()[valid_cmd[0]](buffer, valid_cmd[1])
+
+
+def write_command_error(message, *, full_command="", command="", args=""):
+    command_parts = ["/mattermost"]
+    if full_command:
+        command_parts.append(full_command)
+    else:
+        command_parts.append(command)
+        command_parts.append(args)
+    full_command = " ".join(filter(None, command_parts))
+    shared.core_buffer.print(f'{message} "{full_command}" (help on command: /help mattermost)', error=True)
+
+
+def setup_commands():
+    WeeChatHookCommand(
+        "mattermost",
+        "Mattermost commands",
+        "||".join([f"{c.name} {c.args}" for c in commands]),
+        "\n".join([f"{c.name.rjust(10)}: {c.description}" for c in commands]),
+        "||".join([f"{c.name} {c.completion}" for c in commands]),
+        callback=WeeChatCallback(mattermost_command_cb),
+    )
+
+
+
+
+@dataclass
+class Completion:
+    item: str
+    description: str
+    callback: WeeChatCallback
+
+
+completions = []
+
+
+def weechat_completion(f):
+    item = f.__name__.removeprefix("completion_")
+    fnames = f.__code__.co_varnames
+    mattermost_channel_required = len(fnames) > 1 and fnames[1] == "channel"
+
+    @wraps(f)
+    def wrapper(data, completion_item, buffer_pointer, completion):
+        if mattermost_channel_required:
+            channel = get_channel_from_buffer_pointer(buffer_pointer)
+
+            if not channel:
+                return weechat.WEECHAT_RC_OK
+
+            err = f(completion, channel)
+        else:
+            err = f(completion)
+
+        if err:
+            return weechat.WEECHAT_RC_ERROR
+
+        return weechat.WEECHAT_RC_OK
+
+    description = f.__doc__
+    completions.append(Completion(item, description, WeeChatCallback(wrapper)))
+
+    return wrapper
+
+
+@weechat_completion
+def completion_mattermost_team_channels(completion):
+    "complete team channels (private/public) for Mattermost"
+
+    for server in shared.servers.values():
+        weechat.completion_list_add(completion, server.id, 0, weechat.WEECHAT_LIST_POS_SORT)
+        for team in server.teams.values():
+            for channel in team.channels.values():
+                buffer_name = channel.buffer.short_name
+                weechat.completion_list_add(completion, buffer_name, 0, weechat.WEECHAT_LIST_POS_SORT)
+
+
+@weechat_completion
+def completion_mattermost_server_channels(completion):
+    "complete server channels (direct/group) for Mattermost"
+
+    for server in shared.servers.values():
+        for channel in server.channels.values():
+            buffer_name = channel.buffer.short_name
+            weechat.completion_list_add(completion, buffer_name, 0, weechat.WEECHAT_LIST_POS_SORT)
+
+
+@weechat_completion
+def completion_mattermost_server_ids(completion):
+    "complete server ids for Mattermost"
+
+    for server_id in shared.servers:
+        weechat.completion_list_add(completion, server_id, 0, weechat.WEECHAT_LIST_POS_SORT)
+
+
+@weechat_completion
+def completion_mattermost_slash_commands(completion):
+    "complete Mattermost slash commands"
+
+    slash_commands = [
+        "away",
+        "code",
+        "collapse",
+        "dnd",
+        "echo",
+        "expand",
+        "groupmsg",
+        "header",
+        "help",
+        "invite",
+        "invite_people",
+        "join",
+        "kick",
+        "leave",
+        "logout",
+        "me",
+        "msg",
+        "mute",
+        "offline",
+        "online",
+        "purpose",
+        "rename",
+        "search",
+        "settings",
+        "shortcuts",
+        "shrug",
+        "status",
+    ]
+
+    for slash_command in slash_commands:
+        weechat.completion_list_add(completion, slash_command, 0, weechat.WEECHAT_LIST_POS_SORT)
+
+
+# use same item name as default weechat
+@weechat_completion
+def completion_nicks(completion, channel):
+    "complete @-nicks for Mattermost"
+
+    for user in channel.users:
+        weechat.completion_list_add(completion, user.username, 1, weechat.WEECHAT_LIST_POS_SORT)
+        weechat.completion_list_add(completion, f"@{user.username}", 1, weechat.WEECHAT_LIST_POS_SORT)
+
+
+@weechat_completion
+def completion_mattermost_emojis(completion, channel):
+    "complete :emojis: for Mattermost"
+
+    for emoji in shared.default_emojis:
+        weechat.completion_list_add(completion, f":{emoji}:", 0, weechat.WEECHAT_LIST_POS_SORT)
+
+    for emoji in channel.server.custom_emojis:
+        weechat.completion_list_add(completion, f":{emoji}:", 0, weechat.WEECHAT_LIST_POS_SORT)
+
+
+@weechat_completion
+def completion_mattermost_mentions(completion, channel):
+    "complete @-mentions for Mattermost"
+
+    for mention in MENTIONS:
+        weechat.completion_list_add(completion, mention, 0, weechat.WEECHAT_LIST_POS_SORT)
+
+
+def setup_completions():
+    for c in completions:
+        WeeChatHookCompletion(c.item, c.description, callback=c.callback)
+
+cursor_keybindings = {
+    "+": "hsignal:mattermost_cursor_post_toggle_reaction; /input insert :+1:; /input return",
+    "-": "hsignal:mattermost_cursor_post_toggle_reaction; /input insert :-1:; /input return",
+    "D": "hsignal:mattermost_cursor_post_delete",
+    "F": "hsignal:mattermost_cursor_post_save_files",
+    "R": "hsignal:mattermost_cursor_post_delete_all_reactions",
+    "f": "hsignal:mattermost_cursor_post_open_files",
+    "o": "hsignal:mattermost_cursor_post_open",
+    "r": "hsignal:mattermost_cursor_post_toggle_reaction; /input insert :; /cursor stop",
+    "t": "hsignal:mattermost_cursor_post_reply; /cursor stop",
+    "u": "hsignal:mattermost_cursor_post_insert_url; /cursor stop",
+    "v": "hsignal:mattermost_cursor_post_toggle_reaction_nicks",
+}
+
+
+def setup_keybindings():
+    weechat.key_bind(
+        "cursor",
+        {f"@chat(python.wee_most.*):{key}": command for key, command in cursor_keybindings.items()},
+    )
+
+
+
+
+@dataclass
+class Signal:
+    name: str
+    callback: WeeChatCallback
+
+
+signals = []
+hsignals = []
+
+
+def weechat_signal_cursor_post(f):
+    name = f.__name__.removeprefix("signal_")
+
+    @wraps(f)
+    def wrapper(data, signal, signal_data):
+        tags = signal_data["_chat_line_tags"].split(",")
+
+        for tag in tags:
+            if tag.startswith("post_id_"):
+                post_id = tag[8:]
+                break
+        else:
+            return weechat.WEECHAT_RC_OK
+
+        buffer_pointer = signal_data["_buffer"]
+
+        channel = get_channel_from_buffer_pointer(buffer_pointer)
+        if not channel:
+            return weechat.WEECHAT_RC_ERROR
+
+        try:
+            post = channel.get_post(post_id)
+        except PostNotFoundError:
+            return weechat.WEECHAT_RC_ERROR
+
+        err = f(post)
+
+        if err:
+            return weechat.WEECHAT_RC_ERROR
+
+        return weechat.WEECHAT_RC_OK
+
+    hsignals.append(Signal(name, WeeChatCallback(wrapper)))
+
+    return wrapper
+
+
+def weechat_signal(f):
+    name = f.__name__.removeprefix("signal_")
+
+    @wraps(f)
+    def wrapper(data, signal, signal_data):
+        err = f(signal_data)
+
+        if err:
+            return weechat.WEECHAT_RC_ERROR
+
+        return weechat.WEECHAT_RC_OK
+
+    signals.append(Signal(name, WeeChatCallback(wrapper)))
+
+    return wrapper
+
+
+@weechat_signal_cursor_post
+def signal_cursor_post_insert_id(post):
+    post.channel.buffer.run_command(f"/input insert \\x20{post.id}\\x20")
+
+
+@weechat_signal_cursor_post
+def signal_cursor_post_insert_url(post):
+    post.channel.buffer.run_command(f"/input insert \\x20{post.url}\\x20")
+
+
+@weechat_signal_cursor_post
+def signal_cursor_post_delete(post):
+    post.channel.buffer.run_command(f"/input send /mattermost post delete {post.id}")
+
+
+@weechat_signal_cursor_post
+def signal_cursor_post_reply(post):
+    post.channel.buffer.run_command("/input delete_line")
+    post.channel.buffer.run_command(f"/input insert /mattermost post reply {post.id}\\x20")
+
+
+@weechat_signal_cursor_post
+def signal_cursor_post_toggle_reaction_nicks(post):
+    post.channel.buffer.run_command(f"/input send /mattermost post reaction toggle_nicks {post.id}")
+
+
+@weechat_signal_cursor_post
+def signal_cursor_post_add_reaction(post):
+    post.channel.buffer.run_command("/input delete_line")
+    post.channel.buffer.run_command(f"/input insert /mattermost post reaction add {post.id}\\x20")
+
+
+@weechat_signal_cursor_post
+def signal_cursor_post_toggle_reaction(post):
+    post.channel.buffer.run_command("/input delete_line")
+    post.channel.buffer.run_command(f"/input insert /mattermost post reaction toggle {post.id}\\x20")
+
+
+@weechat_signal_cursor_post
+def signal_cursor_post_delete_reaction(post):
+    post.channel.buffer.run_command("/input delete_line")
+    post.channel.buffer.run_command(f"/input insert /mattermost post reaction delete {post.id}\\x20")
+
+
+@weechat_signal_cursor_post
+def signal_cursor_post_delete_all_reactions(post):
+    post.channel.buffer.run_command(f"/input send /mattermost post reaction delete all {post.id}")
+
+
+@weechat_signal_cursor_post
+def signal_cursor_post_open(post):
+    post.open()
+
+
+@weechat_signal_cursor_post
+def signal_cursor_post_save_files(post):
+    post.save_files(download_if_missing=True)
+
+
+@weechat_signal_cursor_post
+def signal_cursor_post_open_files(post):
+    post.open_files(download_if_missing=True)
+
+
+@weechat_signal
+def signal_buffer_switch(buffer_pointer):
+    if shared.previous_channel:
+        shared.previous_channel.mark_as_read()
+
+    channel = get_channel_from_buffer_pointer(buffer_pointer)
+    if channel:
+        channel.server.api.post_users_status_ids(
+            user_ids=[user.id for user in channel.users],
+            callback=WeeChatCallback(
+                hydrate_channel_users_status_cb,
+                [channel.id],
+            ),
+        )
+
+    shared.previous_channel = channel
+
+
+def setup_signals():
+    for s in hsignals:
+        WeeChatHookHSignal(
+            f"mattermost_{s.name}",
+            callback=s.callback,
+        )
+
+    for s in signals:
+        WeeChatHookSignal(
+            s.name,
+            callback=s.callback,
+        )
+
+
+
+
+def shutdown_cb():
+    for server in shared.servers.values():
+        if server.is_connected():
+            server.disconnect()
+
+    return weechat.WEECHAT_RC_OK
+
+
+def register_script():
+    shutdown_callback = WeeChatCallback(shutdown_cb)
+
+    weechat.register(
+        "wee_most",
+        "Damien Tardy-Panis <damien.dev@tardypad.me>",
+        "0.4.0",
+        "GPL3",
+        "Mattermost integration",
+        shutdown_callback.name,
+        shutdown_callback.data_as_string(),
+    )
+
+
+def load_default_emojis():
+    data_dir = weechat.info_get("weechat_data_dir", "")
+    emojis_file_path = f"{data_dir}/wee_most_emojis.json"
+    try:
+        with open(emojis_file_path, "r") as emojis_file:
+            shared.default_emojis = json.load(emojis_file)
+    except OSError:
+        pass
+
+
+def setup():
+    register_script()
+
+    shared.core_buffer = WeeChatBufferCore()
+
+    load_default_emojis()
+
+    shared.config = Config()
+    shared.config.load()
+
+    setup_commands()
+    setup_completions()
+    setup_keybindings()
+    setup_signals()
+    setup_timers()
+
+
+
+def get_buffer_user_status_cb(data, remaining_calls):
+    buffer_pointer = weechat.current_buffer()
+    channel = get_channel_from_buffer_pointer(buffer_pointer)
+
+    if channel:
+        channel.server.api.post_users_status_ids(
+            user_ids=[user.id for user in channel.users],
+            callback=WeeChatCallback(
+                hydrate_channel_users_status_cb,
+                [channel.id],
+            ),
+        )
+
+    return weechat.WEECHAT_RC_OK
+
+
+def setup_timers():
+    WeeChatHookTimer(
+        60 * 1000,
+        callback=WeeChatCallback(get_buffer_user_status_cb),
+    )
+
 
 class Attachment:
     def __init__(self, **kwargs):
@@ -840,14 +3163,14 @@ class Attachment:
         title = ""
         # write link as markdown link for later generic formatting
         if self.title and self.title_link:
-            title = "{} []({})".format(self.title, self.title_link)
+            title = f"{self.title} []({self.title_link})"
         elif self.title:
             title = self.title
         elif self.title_link:
-            title = "[]({})".format(self.title_link)
+            title = f"[]({self.title_link})"
 
         if title:
-            att.append(colorize(format_style(title), config.get_value("color", "attachment_title")))
+            att.append(colorize(format_style(title), shared.config.color.attachment_title.value))
 
         if self.text:
             att.append(self.text)
@@ -856,59 +3179,440 @@ class Attachment:
             for field in self.fields:
                 field_text = ""
                 if field["title"] and field["value"]:
-                    field_text = "{}: {}".format(field["title"], field["value"])
+                    field_text = f"{field['title']}: {field['value']}"
                 elif field["title"]:
-                    field_text = "{}: ".format(field["title"])
+                    field_text = f"{field['title']}: "
                 elif field["value"]:
                     field_text = field["value"]
 
                 if field_text:
-                    att.append(colorize(format_style(field_text), config.get_value("color", "attachment_field")))
+                    att.append(colorize(format_style(field_text), shared.config.color.attachment_field.value))
 
         if self.footer:
             att.append(self.footer)
 
         return format_markdown_links("\n".join(att))
 
-def post_post_cb(buffer, command, rc, out, err):
-    server = get_server_from_buffer(buffer)
 
-    if rc != 0:
-        server.print_error("Cannot send post")
-        return weechat.WEECHAT_RC_ERROR
+class Attachments:
+    def __init__(self, **kwargs):
+        self._data = []
 
-    return weechat.WEECHAT_RC_OK
+        if "attachments" in kwargs["props"] and kwargs["props"]["attachments"] is not None:
+            for attachment_data in kwargs["props"]["attachments"]:
+                self._data.append(Attachment(**attachment_data))
 
-def colorize(sentence, color):
-    return "{}{}{}".format(weechat.color(color), sentence, weechat.color("reset"))
+    def render(self):
+        return "\n\n".join([a.render() for a in self._data])
+
+
+
+
+class File:
+    def __init__(self, server, post, **kwargs):
+        self.id = kwargs["id"]
+        self.name = kwargs["name"]
+        self.extension = kwargs["extension"]
+        self.server = server
+        self.post = post
+        self.url = server.api_url(f"files/{self.id}")
+
+        self._dir_path_download = os.path.expanduser(shared.config.file.download_location.value)
+        self._dir_path_tmp = weechat.string_eval_path_home(
+            "${weechat_runtime_dir}" + f"/wee_most_files_{self.server.id}",
+            {},
+            {},
+            {},
+        )
+
+    def render(self):
+        name = colorize(shared.config.format.file_name.value.format(self.name), shared.config.color.file_name.value)
+        url = colorize(shared.config.format.file_url.value.format(self.url), shared.config.color.file_url.value)
+
+        text = f"{name}{url}"
+
+        if self._is_downloaded():
+            suffix = colorize(
+                shared.config.look.files_downloaded_suffix.value, shared.config.color.files_downloaded_suffix.value
+            )
+            text += f"\n{suffix}"
+
+        return text
+
+    @property
+    def _path_tmp(self):
+        return f"{self._dir_path_tmp}/{self.id}.{self.extension}"
+
+    @property
+    def _path_download(self):
+        return f"{self._dir_path_download}/{self.id}-{self.name}"
+
+    def _is_downloaded(self):
+        return os.path.isfile(self._path_download)
+
+    def _download(self, action):
+        if not os.path.exists(self._dir_path_tmp):
+            try:
+                os.makedirs(self._dir_path_tmp)
+            except OSError:
+                self.server.buffer.print(
+                    f"Failed to create directory for downloading files: {self._dir_path_tmp}", error=True
+                )
+                return
+
+        # TODO: fix this deferred import used to prevent circular imports
+
+        self.server.api.get_file(
+            file_id=self.id,
+            file_out_path=self._path_tmp,
+            callback=WeeChatCallback(
+                file_get_cb,
+                [self.post.channel.id, self.post.id, self.id, action],
+            ),
+        )
+
+    def save(self, download_if_missing=False):
+        if self._is_downloaded():
+            return
+
+        if not os.path.isfile(self._path_tmp):
+            if download_if_missing:
+                self._download(action="save")
+                return
+
+            self.server.buffer.print(f"Failed to save file {self.id}: not downloaded", error=True)
+            return
+
+        if not os.path.exists(self._dir_path_download):
+            try:
+                os.makedirs(self._dir_path_download)
+            except OSError:
+                self.server.buffer.print(
+                    f"Failed to create directory for downloading files: {self._dir_path_download}", error=True
+                )
+                return
+
+        try:
+            shutil.copyfile(self._path_tmp, self._path_download)
+        except OSError:
+            self.server.buffer.print(f"Failed to copy file to download directory: {self._path_download}", error=True)
+            return
+
+        self.post.channel.update_post(self.post.id)
+
+    def open(self, download_if_missing=False):
+        if not os.path.isfile(self._path_tmp):
+            if download_if_missing:
+                self._download(action="open")
+                return
+
+            self.server.buffer.print(f"Failed to open file {self.id}: not downloaded", error=True)
+            return
+
+        open_file(self._path_tmp)
+
+
+class Files:
+    def __init__(self, server, post, **kwargs):
+        self._data = {}
+
+        if "metadata" in kwargs and "files" in kwargs["metadata"]:
+            for file_data in kwargs["metadata"]["files"]:
+                file = File(server, post, **file_data)
+                self._data[file.id] = file
+
+    def render(self):
+        return "\n".join([f.render() for f in self._data.values()])
+
+    def save(self, file_id=None, download_if_missing=False):
+        if file_id:
+            self._data[file_id].save(download_if_missing)
+        else:
+            for file in self._data.values():
+                file.save(download_if_missing)
+
+    def open(self, file_id=None, download_if_missing=False):
+        if file_id:
+            self._data[file_id].open(download_if_missing)
+        else:
+            for file in self._data.values():
+                file.open(download_if_missing)
+
+
+class Post:
+    def __init__(self, channel, **kwargs):
+        self.id = kwargs["id"]
+        self.root_id = kwargs["root_id"]
+        self.channel = channel
+        self.message = kwargs["message"]
+        self.type = kwargs["type"]
+        self.created_at = kwargs["create_at"]
+        self.edited = kwargs["edit_at"] != 0
+
+        if kwargs["delete_at"] != 0:
+            raise DeletedPostError(self.id)
+
+        self.user = self.channel.server.get_user(kwargs["user_id"])
+
+        self._files = Files(self.channel.server, self, **kwargs)
+        self._reactions = Reactions(self.channel.server, **kwargs)
+        self._attachments = Attachments(**kwargs)
+
+        self.from_bot = kwargs["props"].get("from_bot", False) or kwargs["props"].get("from_webhook", False)
+        self.username_override = kwargs["props"].get("override_username")
+
+        # custom properties (not from Mattermost post data)
+        self.thread_root = False
+        self.written_to_buffer = False
+
+        self.channel.register_post(self)
+
+    @property
+    def read(self):
+        return self.created_at <= self.channel.last_viewed_at
+
+    @property
+    def url(self):
+        if hasattr(self.channel, "team"):
+            team_name = self.channel.team.name
+        else:
+            team_name = next(iter(self.channel.server.teams.values())).name
+
+        return self.channel.server.url(f"{team_name}/pl/{self.id}")
+
+    def edit_from(self, post):
+        self.thread_root = post.thread_root
+        self.written_to_buffer = post.written_to_buffer
+
+    def render_nick(self):
+        prefix_string = shared.config.look.nick_prefix.value
+        prefix_color = shared.config.color.chat_nick_prefix.value
+        prefix = colorize(prefix_string, prefix_color)
+
+        suffix_string = shared.config.look.nick_suffix.value
+        suffix_color = shared.config.color.chat_nick_suffix.value
+        suffix = colorize(suffix_string, suffix_color)
+
+        nick = self.username_override or self.user.nick
+        nick = colorize(nick, self.user.color)
+
+        if self.from_bot:
+            nick += colorize(shared.config.look.bot_suffix.value, shared.config.color.bot_suffix.value)
+
+        return f"{prefix}{nick}{suffix}"
+
+    def render_message(self):
+        # remove tabs to prevent display issue on multiline messages
+        # where 2 tabs at the beginning of a line results in no alignment
+        tab_width = shared.config.look.tab_width.value
+        main_text = self.message.replace("\t", " " * tab_width)
+
+        main_text = main_text.strip("\n")
+        main_text = format_markdown_links(main_text)
+
+        if self.edited and main_text:
+            suffix = colorize(shared.config.look.edited_suffix.value, shared.config.color.edited_suffix.value)
+            main_text += f"\n{suffix}"
+
+        full_text = main_text
+
+        attachments_text = self._attachments.render()
+        if attachments_text:
+            full_text += "\n\n" if full_text else ""
+            full_text += attachments_text
+
+        files_text = self._files.render()
+        if files_text:
+            full_text += "\n" if full_text else ""
+            full_text += files_text
+
+        full_text = format_emojis(full_text)
+        full_text = format_style(full_text)
+
+        if self.edited and not main_text:
+            suffix = colorize(shared.config.look.edited_suffix.value, shared.config.color.edited_suffix.value)
+            full_text += f"\n{suffix}"
+
+        full_text += self._reactions.render()
+
+        return full_text
+
+    def add_reaction(self, reaction):
+        self._reactions.add(reaction)
+
+    def remove_reaction(self, reaction):
+        self._reactions.remove(reaction)
+
+    def toggle_reaction_nicks(self):
+        self._reactions.toggle_nicks()
+
+    def get_my_reactions(self):
+        return self._reactions.get_mine()
+
+    def save_files(self, file_id=None, download_if_missing=False):
+        self._files.save(file_id, download_if_missing)
+
+    def open_files(self, file_id=None, download_if_missing=False):
+        self._files.open(file_id, download_if_missing)
+
+    def open(self):
+        open_url(self.url)
+
+
+class Reaction:
+    def __init__(self, server, **kwargs):
+        self.user = server.get_user(kwargs["user_id"])
+        self.emoji_name = kwargs["emoji_name"]
+        self.id = f"{self.user}_{self.emoji_name}"
+
+    def render(self):
+        if self.user.is_me:
+            color = shared.config.color.reaction_own.value
+        else:
+            color = shared.config.color.reaction.value
+
+        name = f":{colorize(self.emoji_name, color)}:"
+        char = shared.default_emojis.get(self.emoji_name, "")
+
+        match shared.config.look.reaction_as.value:
+            case "emoji":
+                if char:
+                    return char
+            case "both":
+                return f"{name}{char}"
+
+        return name
+
+    def render_nick(self):
+        user_string = self.user.nick
+        if shared.config.look.reaction_nick_colorize.value:
+            user_string = colorize(user_string, self.user.color)
+        return user_string
+
+
+class ReactionsGroup:
+    def __init__(self, emoji_name, show_nicks):
+        self._emoji_name = emoji_name
+        self._data = []
+        self._show_nicks = show_nicks
+
+    def add_reaction(self, reaction):
+        if reaction.emoji_name != self._emoji_name:
+            return
+        self._data.append(reaction)
+
+    def render(self):
+        main_reaction = self._data[0]
+        for r in self._data:
+            if r.user.is_me:
+                # reaction will have then the right color
+                main_reaction = r
+                break
+
+        reaction_string = main_reaction.render()
+
+        if self._show_nicks:
+            users_string = [r.render_nick() for r in self._data]
+            return f"{reaction_string}({','.join(users_string)})"
+
+        return f"{reaction_string}{len(self._data)}"
+
+
+class Reactions:
+    def __init__(self, server, **kwargs):
+        self._data = {}
+        self._show_nicks = shared.config.look.reaction_nick_show.value
+
+        if "metadata" in kwargs and "reactions" in kwargs["metadata"]:
+            for reaction_data in kwargs["metadata"]["reactions"]:
+                reaction = Reaction(server, **reaction_data)
+                self._data[reaction.id] = reaction
+
+    def add(self, reaction):
+        self._data[reaction.id] = reaction
+
+    def remove(self, reaction):
+        del self._data[reaction.id]
+
+    def get_mine(self):
+        return [reaction for reaction in self._data.values() if reaction.user.is_me]
+
+    def toggle_nicks(self):
+        self._show_nicks = not self._show_nicks
+
+    def render(self):
+        if not self._data:
+            return ""
+
+        reactions_string = []
+
+        if shared.config.look.reaction_group.value:
+            reactions_groups = {}
+            for r in self._data.values():
+                if r.emoji_name not in reactions_groups:
+                    reactions_groups[r.emoji_name] = ReactionsGroup(r.emoji_name, self._show_nicks)
+
+                reactions_groups[r.emoji_name].add_reaction(r)
+
+            for rg in reactions_groups.values():
+                reactions_string.append(rg.render())
+
+        else:
+            for r in self._data.values():
+                if self._show_nicks:
+                    reaction_string = f"{r.render()}({r.render_nick()})"
+                else:
+                    reaction_string = f"{r.render()}"
+
+                reactions_string.append(reaction_string)
+
+        return f" [{' '.join(reactions_string)}]"
+
+
+
+
+def format_emojis(text):
+    def emoji_repl(match):
+        name = match[0]
+        char = shared.default_emojis.get(name.strip(":"), None)
+
+        match shared.config.look.render_emoji_as.value:
+            case "emoji":
+                if char:
+                    return char
+            case "both":
+                return f"{name}{char}"
+
+        return name
+
+    p = re.compile(r":[a-z0-9_+-]*:")
+    new_text = p.sub(emoji_repl, text)
+
+    return new_text
+
 
 # needs to be called on uncolored text
 def format_style(text):
     text = re.sub(
-            r"(^| |\")(?:\*\*\*|___)([^*\n`]+)(?:\*\*\*|___)(?=[^\w]|$)",
-            r"\1{}{}\2{}{}".format(
-                weechat.color("bold"), weechat.color("italic"), weechat.color("-bold"), weechat.color("-italic")
-                ),
-            text,
-            flags=re.MULTILINE,
-            )
+        r"(^| |\")(?:\*\*\*|___)([^*\n`]+)(?:\*\*\*|___)(?=[^\w]|$)",
+        f"\\1{weechat.color('bold')}{weechat.color('italic')}\\2{weechat.color('-bold')}{weechat.color('-italic')}",
+        text,
+        flags=re.MULTILINE,
+    )
     text = re.sub(
-            r"(^| |\")(?:\*\*|__)([^*\n`]+)(?:\*\*|__)(?=[^\w]|$)",
-            r"\1{}\2{}".format(
-                weechat.color("bold"), weechat.color("-bold")
-                ),
-            text,
-            flags=re.MULTILINE,
-            )
+        r"(^| |\")(?:\*\*|__)([^*\n`]+)(?:\*\*|__)(?=[^\w]|$)",
+        f"\\1{weechat.color('bold')}\\2{weechat.color('-bold')}",
+        text,
+        flags=re.MULTILINE,
+    )
     text = re.sub(
-            r"(^| |\")(?:\*|_)([^*\n`]+)(?:\*|_)(?=[^\w]|$)",
-            r"\1{}\2{}".format(
-                weechat.color("italic"), weechat.color("-italic")
-                ),
-            text,
-            flags=re.MULTILINE,
-            )
+        r"(^| |\")(?:\*|_)([^*\n`]+)(?:\*|_)(?=[^\w]|$)",
+        f"\\1{weechat.color('italic')}\\2{weechat.color('-italic')}",
+        text,
+        flags=re.MULTILINE,
+    )
     return text
+
 
 def format_markdown_links(text):
     links = []
@@ -919,738 +3623,459 @@ def format_markdown_links(text):
         if text == url:
             return text
         counter = len(links) + 1
-        links.append(colorize("[{}]: {}".format(counter, url), config.get_value("color", "reference_link")))
+        links.append(colorize(f"[{counter}]: {url}", shared.config.color.reference_link.value))
         if text:
-            return "[{}] [{}]".format(text, counter)
-        return "[{}]".format(counter)
+            return f"[{text}] [{counter}]"
+        return f"[{counter}]"
 
-    p = re.compile('\[([^]]*)\]\(([^\)*]*)\)')
+    p = re.compile(r"\[([^]]*)\]\(([^\)*]*)\)")
     new_text = p.sub(link_repl, text)
 
     if links:
-        return "{}\n{}".format(new_text, "\n".join(links))
+        return f"{new_text}\n{'\n'.join(links)}"
 
     return new_text
+class DuplicatedChannelError(Exception):
+    def __init__(self, channel_id):
+        super().__init__(f"Channel '{channel_id}' already exists")
 
-def get_line_data_tags(line_data):
-    tags = []
 
-    tags_count = weechat.hdata_integer(weechat.hdata_get("line_data"), line_data, "tags_count")
-    for i in range(tags_count):
-        tag = weechat.hdata_string(weechat.hdata_get("line_data"), line_data, "{}|tags_array".format(i))
-        tags.append(tag)
+class DuplicatedTeamError(Exception):
+    def __init__(self, team_id):
+        super().__init__(f"Team '{team_id}' already exists")
 
-    return tags
 
-def is_post_line_data(line_data, post_id):
-    post_id_tag = "post_id_{}".format(post_id)
-    tags = get_line_data_tags(line_data)
+class ChannelNotFoundError(Exception):
+    pass
 
-    for tag in tags:
-        if tag.startswith(post_id_tag):
-            return True
 
-def find_buffer_last_post_line_data(buffer, post_id):
-    lines = weechat.hdata_pointer(weechat.hdata_get("buffer"), buffer, "lines")
-    line = weechat.hdata_pointer(weechat.hdata_get("lines"), lines, "last_line")
+class PostNotFoundError(Exception):
+    def __init__(self, post_id):
+        super().__init__(f"Post '{post_id}' not found")
 
-    line_data = weechat.hdata_pointer(weechat.hdata_get("line"), line, "data")
-    while True:
-        if is_post_line_data(line_data, post_id):
-            return line_data
-        line = weechat.hdata_pointer(weechat.hdata_get("line"), line, "prev_line")
-        if "" == line:
-            return None
-        line_data = weechat.hdata_pointer(weechat.hdata_get("line"), line, "data")
 
-def find_buffer_first_post_line_data(buffer, post_id):
-    lines = weechat.hdata_pointer(weechat.hdata_get("buffer"), buffer, "lines")
-    line = weechat.hdata_pointer(weechat.hdata_get("lines"), lines, "first_line")
+class UserNotFoundError(Exception):
+    def __init__(self, user_id):
+        super().__init__(f"User '{user_id}' not found")
 
-    line_data = weechat.hdata_pointer(weechat.hdata_get("line"), line, "data")
-    while True:
-        if is_post_line_data(line_data, post_id):
-            return line_data
-        line = weechat.hdata_pointer(weechat.hdata_get("line"), line, "next_line")
-        if "" == line:
-            return None
-        line_data = weechat.hdata_pointer(weechat.hdata_get("line"), line, "data")
 
-CHANNEL_TYPES = {
-    "D": "direct",
-    "G": "group",
-    "O": "public", # ordinary
-    "P": "private",
-}
+class DeletedPostError(Exception):
+    def __init__(self, post_id):
+        super().__init__(f"Post '{post_id}' is deleted")
 
-NICK_GROUPS = {
-    "away": "1|Away",
-    "dnd": "2|Do not disturb",
-    "offline": "3|Offline",
-    "online": "0|Online",
-    "unknown": "9|Unknown",
-}
 
-class ChannelBase:
-    def __init__(self, server, **kwargs):
-        self.id = kwargs["id"]
-        self.type = CHANNEL_TYPES.get(kwargs["type"])
-        self.title = kwargs["header"]
-        self.server = server
-        self.name = self._format_name(kwargs["display_name"], kwargs["name"])
+MENTIONS = ["@here", "@channel", "@all"]
+
+
+class Server:
+    def __init__(self, id):
+        self.id = id
+
+        self.config = shared.config.server.create_server_config(self.id)
+
+        self.token = self._get_saved_token()
+
+        self.api = ServerApi(self)
+        self.me = None
+        self.highlight_words = []
+        self._users = {}
+        self.teams = {}
         self.buffer = None
-        self.posts = {}
-        self.users = {}
-        self._is_loading = False
-        self._is_muted = None
-        self.last_post_id = None
-        self.last_read_post_id = None
-        self.last_viewed_at = 0
+        self.channels = {}
+        self.ws = None
+        self.ws_message_handler = ServerWebSocketMessageHandler(self)
+        self._hooks = []
+        self.closed_channels = {}
+        self.custom_emojis = []
+
+        self._is_unloading = False
+
+    def _create_buffer(self):
+        # use "*" character so that the buffer is unique and gets sorted before all server buffers
+        buffer_name = f"wee_most.{self.id}*"
+
+        self.buffer = Buffer(
+            buffer_name,
+            {
+                "short_name": self.id,
+            },
+            {
+                "server": self.id,
+                "type": "server",
+            },
+        )
+
+    def register_team(self, team):
+        if team.id in self.teams:
+            raise DuplicatedTeamError(team.id)
+
+        self.teams[team.id] = team
+
+    def unregister_team(self, team_id):
+        if self._is_unloading:
+            return
+
+        if team_id in self.teams:
+            del self.teams[team_id]
+
+    def register_channel(self, channel):
+        if channel.id in self.channels:
+            raise DuplicatedChannelError(channel.id)
+
+        self.channels[channel.id] = channel
+
+    def unregister_channel(self, channel_id):
+        if self._is_unloading:
+            return
+
+        if channel_id in self.channels:
+            del self.channels[channel_id]
+            return
+
+        for team in self.teams.values():
+            if channel_id in team.channels:
+                del team.channels[channel_id]
+                return
+
+    def init_me(self, **kwargs):
+        self.me = User(**kwargs)
+        self.me.color = shared.config.color.chat_nick_self.value
+        self.me.is_me = True
+
+        if kwargs["notify_props"]["first_name"] == "true":
+            self.highlight_words.append(kwargs["first_name"])
+
+        if kwargs["notify_props"]["channel"] == "true":
+            self.highlight_words.extend(MENTIONS)
+
+        if kwargs["notify_props"]["mention_keys"]:
+            self.highlight_words.extend(kwargs["notify_props"]["mention_keys"].split(","))
+
+    def _get_saved_token(self):
+        return weechat.string_eval_expression(f"${{sec.data.{self.id}_token}}", {}, {}, {})
+
+    def save_token(self):
+        weechat.command("", f"/mute secure set {self.id}_token {self.token}")
+
+    def delete_saved_token(self):
+        weechat.command("", f"/mute secure del {self.id}_token")
+
+    def url(self, path=""):
+        base_url = self.config.url.value.rstrip("/")
+        if not path:
+            return base_url
+        return f"{base_url}/{path.lstrip('/')}"
+
+    def api_url(self, path):
+        return self.url(f"api/v4/{path.lstrip('/')}")
+
+    def get_user(self, user_id):
+        try:
+            return self._users[user_id]
+        except KeyError as e:
+            raise UserNotFoundError(user_id) from e
+
+    def register_user(self, user):
+        self._users[user.id] = user
+
+    def get_channel(self, channel_id):
+        if channel_id in self.channels:
+            return self.channels[channel_id]
+
+        for team in self.teams.values():
+            if channel_id in team.channels:
+                return team.channels[channel_id]
+
+        raise ChannelNotFoundError(f"Channel '{channel_id}' not found")
+
+    def get_direct_channels(self):
+        channels = []
+
+        for channel in self.channels.values():
+            if isinstance(channel, DirectChannel):
+                channels.append(channel)
+
+        return channels
+
+    def get_direct_channel(self, user_id):
+        for channel in self.channels.values():
+            if isinstance(channel, DirectChannel) and channel.user.id == user_id:
+                return channel
+
+        raise ChannelNotFoundError(f"Direct channel for user '{user_id}' not found")
+
+    def fetch_direct_channels_user_status(self, channel=None):
+        user_ids = []
+
+        if channel:
+            user_ids.append(channel.user.id)
+        else:
+            for ch in self.get_direct_channels():
+                user_ids.append(ch.user.id)
+
+        self.api.post_users_status_ids(
+            user_ids=user_ids,
+            callback=WeeChatCallback(update_direct_channels_name_cb),
+        )
+
+    def connect(self):
+        if self.is_connected():
+            self.buffer.print("Already connected", error=True)
+            return
 
         self._create_buffer()
 
-    def _create_buffer(self):
-        buffer_name = self._format_buffer_name()
-        self.buffer = weechat.buffer_new(buffer_name, "channel_input_cb", "", "", "")
+        self.buffer.print(f"Connecting to {self.id}")
 
-        weechat.buffer_set(self.buffer, "short_name", self.name)
-        weechat.buffer_set(self.buffer, "title", self.title)
-
-        weechat.buffer_set(self.buffer, "localvar_set_server_id", self.server.id)
-        weechat.buffer_set(self.buffer, "localvar_set_channel_id", self.id)
-        weechat.buffer_set(self.buffer, "localvar_set_type", "channel")
-
-        weechat.buffer_set(self.buffer, "nicklist", "1")
-
-        weechat.buffer_set(self.buffer, "highlight_words", ",".join(self.server.highlight_words))
-        weechat.buffer_set(self.buffer, "localvar_set_nick", self.server.me.nick)
-
-    def _update_buffer_name(self):
-        prefix = ""
-        if self._is_loading:
-            prefix += config.get_value("look", "channel_loading_indicator")
-
-        color = ""
-        if self._is_muted:
-            color = weechat.color(config.get_value("color", "channel_muted"))
-
-        weechat.buffer_set(self.buffer, "short_name", color + prefix + self.name)
-
-    # expects muted status to be set beforehand to notify loading posts accordingly
-    def load(self):
-        self.set_loading(True)
-
-        EVENTROUTER.enqueue_request(
-            "run_get_channel_posts_around_oldest_unread",
-            self.id, self.server, "hydrate_channel_posts_cb", self.buffer
-        )
-
-        EVENTROUTER.enqueue_request(
-            "run_get_channel_members",
-            self.id, self.server, 0, "hydrate_channel_users_cb", "{}|{}|0".format(self.server.id, self.id)
-        )
-
-    def update_properties(self, channel_data):
-        self.name = self._format_name(channel_data["display_name"], channel_data["name"])
-        self.title = channel_data["header"]
-        weechat.buffer_set(self.buffer, "short_name", self.name)
-        weechat.buffer_set(self.buffer, "title", self.title)
-
-    def _update_file_tags(self, post_id):
-        if post_id not in self.posts:
+        if self.token:
+            self.api.get_user(
+                user_id="me",
+                callback=WeeChatCallback(connect_server_cb),
+            )
             return
 
-        post = self.posts[post_id]
-        if not post.files:
-            return
-
-        lines = weechat.hdata_pointer(weechat.hdata_get("buffer"), self.buffer, "lines")
-        line = weechat.hdata_pointer(weechat.hdata_get("lines"), lines, "last_line")
-        line_data = weechat.hdata_pointer(weechat.hdata_get("line"), line, "data")
-
-        # find last line of this post
-        while line and not is_post_line_data(line_data, post_id):
-            line = weechat.hdata_pointer(weechat.hdata_get("line"), line, "prev_line")
-            line_data = weechat.hdata_pointer(weechat.hdata_get("line"), line, "data")
-
-        for file_id in reversed(post.files.keys()):
-            tags = get_line_data_tags(line_data)
-            tags.append("file_id_{}".format(file_id))
-            weechat.hdata_update(weechat.hdata_get("line_data"), line_data, {"tags_array": ",".join(tags)})
-
-            line = weechat.hdata_pointer(weechat.hdata_get("line"), line, "prev_line")
-            line_data = weechat.hdata_pointer(weechat.hdata_get("line"), line, "data")
-
-            if not line or not is_post_line_data(line_data, post.id): # safeguard
-                break
-
-    def _prefix_thread_message(self, message, post_id, root):
-        prefix_format = config.get_value("format", "thread_prefix_root") if root else config.get_value("format", "thread_prefix")
-        prefix_color = config.get_value("color", "thread_prefix_root") if root else config.get_value("color", "thread_prefix")
-
-        if config.get_value("look", "thread_prefix_user_color"):
-            if post_id in self.posts:
-                prefix_color = self.posts[post_id].user.color
-            else:
-                prefix_color = "default"
-
-        suffix_string = config.get_value("look", "thread_prefix_suffix") or weechat.config_string(weechat.config_get("weechat.look.prefix_suffix"))
-        suffix_color = config.get_value("color", "thread_prefix_suffix") or weechat.config_string(weechat.config_get("weechat.color.chat_prefix_suffix"))
-        suffix = colorize(suffix_string, suffix_color)
-
-        prefix = prefix_format.format(post_id[:3])
-        prefix_empty = "{} {} ".format(" " * len(prefix), suffix)
-        prefix = colorize(prefix, prefix_color)
-        prefix_full = "{} {} ".format(prefix, suffix)
-
-        lines = message.split("\n")
-        lines = [ prefix_full + lines[0] ] + [ prefix_empty + l for l in lines[1:] ]
-
-        return "\n".join(lines)
-
-    def remove_post(self, post_id):
-        del self.posts[post_id]
-
-        pointers = self._get_lines_pointers(post_id)
-        if not pointers:
-            return
-
-        lines = [""] * len(pointers)
-        lines[0] = colorize(config.get_value("look", "deleted_suffix"), config.get_value("color", "deleted"))
-
-        for pointer, line in zip(pointers, lines):
-            line_data = weechat.hdata_pointer(weechat.hdata_get("line"), pointer, "data")
-            weechat.hdata_update(weechat.hdata_get("line_data"), line_data, {"message": line, "tags_array":""})
-
-    def edit_post(self, post):
-        post.edited = True
-        self.posts[post.id] = post
-        self.update_post(post)
-
-    def update_post(self, post):
-        pointers = self._get_lines_pointers(post.id)
-        if not pointers:
-            return
-
-        message = post.render_message(lines_count=len(pointers)) + post.render_reactions()
-
-        if post.root_id:
-            message = self._prefix_thread_message(message, post.root_id, root=False)
-        elif post.thread_root:
-            message = self._prefix_thread_message(message, post.id, root=True)
-
-        lines = message.split("\n")
-
-        for pointer, line in zip(pointers, lines):
-            line_data = weechat.hdata_pointer(weechat.hdata_get("line"), pointer, "data")
-            weechat.hdata_update(weechat.hdata_get("line_data"), line_data, {"message": line})
-
-    def _get_lines_pointers(self, post_id):
-        lines = weechat.hdata_pointer(weechat.hdata_get("buffer"), self.buffer, "lines")
-        line = weechat.hdata_pointer(weechat.hdata_get("lines"), lines, "last_line")
-        line_data = weechat.hdata_pointer(weechat.hdata_get("line"), line, "data")
-
-        # find last line of this post
-        while line and not is_post_line_data(line_data, post_id):
-            line = weechat.hdata_pointer(weechat.hdata_get("line"), line, "prev_line")
-            line_data = weechat.hdata_pointer(weechat.hdata_get("line"), line, "data")
-
-        # find all lines of this post
-        pointers = []
-        while line and is_post_line_data(line_data, post_id):
-            pointers.append(line)
-            line = weechat.hdata_pointer(weechat.hdata_get("line"), line, "prev_line")
-            line_data = weechat.hdata_pointer(weechat.hdata_get("line"), line, "data")
-        pointers.reverse()
-
-        return pointers
-
-    def write_post(self, post):
-        self.posts[post.id] = post
-
-        tags = "post_id_{}".format(post.id)
-
-        root_post = self.posts.get(post.root_id)
-        if root_post:
-            root_post.thread_root = True
-            self.update_post(root_post)
-
-        if post.read:
-            tags += ",notify_none"
-        elif root_post and root_post.user == self.server.me and root_post.user != post.user and self.type != 'direct':
-            # if somebody (not us) reply to our post (not in a DM channel)
-            tags += ",notify_highlight"
-        elif self.type in ['direct', 'group']:
-            tags += ",notify_private"
+        if self.config.command_2fa.value:
+            WeeChatHookProcessHashTable(
+                "sh",
+                {
+                    "arg1": "-c",
+                    "arg2": self.config.command_2fa.value,
+                    "buffer_flush": "1",
+                },
+                15000,
+                callback=WeeChatCallback(command_2fa_response_cb, [self.id]),
+            )
         else:
-            tags += ",notify_message"
+            self.api.user_login(
+                token_2fa=None,
+                callback=WeeChatCallback(connect_server_cb, ["login"]),
+            )
 
-        if post.user == self.server.me:
-            tags += ",no_highlight"
+    def disconnect(self):
+        if not self.is_connected():
+            self.buffer.print("Not connected", error=True)
+            return weechat.WEECHAT_RC_ERROR
 
-        prefix = "{}\t".format(post.render_nick())
-        if post.type in [ "system_join_channel", "system_join_team" ]:
-            prefix = weechat.prefix("join")
-        elif post.type in [ "system_leave_channel", "system_leave_team" ]:
-            prefix = weechat.prefix("quit")
+        self.unload()
 
-        message = post.render_message() + post.render_reactions()
-        if post.root_id:
-            message = self._prefix_thread_message(message, post.root_id, root=False)
+    def is_connected(self):
+        return self.buffer is not None
 
-        date = int(post.created_at / 1000)
+    def load(self):
+        try:
+            self.ws = ServerWebSocket(self)
+        except ServerWebSocketException:
+            self.buffer.print("An error occurred while creating the websocket", error=True)
+            raise
 
-        weechat.prnt_date_tags(self.buffer, date, tags, prefix + message)
+        self.buffer.print(f"Connected to {self.id}")
 
-        self._update_file_tags(post.id)
+        self._hooks.append(
+            WeeChatHookTimer(
+                5 * 1000,
+                callback=WeeChatCallback(ws_reconnection_loop_cb, [self.id]),
+            )
+        )
 
-        self.last_post_id = post.id
+        self._hooks.append(
+            WeeChatHookTimer(
+                60 * 1000,
+                callback=WeeChatCallback(get_direct_channels_user_status_cb, [self.id]),
+            )
+        )
 
-    def mark_as_read(self):
-        if self.last_post_id and self.last_post_id == self.last_read_post_id: # prevent spamming on buffer switch
-            return
+        self.api.get_custom_emojis(
+            callback=WeeChatCallback(
+                update_custom_emojis_cb,
+                [0],
+            ),
+        )
 
-        run_post_channel_view(self.id, self.server, "singularity_cb", self.buffer)
+        self.api.get_users(
+            callback=WeeChatCallback(
+                connect_server_users_cb,
+                [0],
+            ),
+        )
 
-    def add_user(self, user_id):
-        if user_id not in self.server.users:
-            return
+        self.api.get_preferences(
+            callback=WeeChatCallback(connect_server_preferences_cb),
+        )
 
-        user = self.server.users[user_id]
+    def rehydrate_channels(self):
+        self.buffer.print("Syncing channels...")
+        for channel in self.channels.values():
+            self._rehydrate_channel(channel)
+        for team in self.teams.values():
+            for channel in team.channels.values():
+                self._rehydrate_channel(channel)
 
-        if user.deleted:
-            return
+    def _rehydrate_channel(self, channel):
+        channel.set_loading(True)
 
-        self.users[user_id] = user
+        self.api.get_channel_posts(
+            after_post_id=channel.last_post_id,
+            channel_id=channel.id,
+            callback=WeeChatCallback(
+                hydrate_channel_posts_cb,
+                [channel.id],
+            ),
+        )
 
-        color = ""
-        if weechat.config_string_to_boolean(weechat.config_string(weechat.config_get("irc.look.color_nicks_in_nicklist"))):
-            color = user.color
-
-        weechat.nicklist_add_nick(self.buffer, "", user.nick, color, "", color, 1)
-
-    def remove_user(self, user_id):
-        user = self.users.pop(user_id, None)
-        if user:
-            nick = weechat.nicklist_search_nick(self.buffer, "", user.nick)
-            weechat.nicklist_remove_nick(self.buffer, nick)
-
-    def update_nicklist(self):
-        for user in self.users.values():
-            self.update_nicklist_user(user)
-
-        self.remove_empty_nick_groups()
-
-    def update_nicklist_user(self, user):
-        group = self._get_nick_group(user.status)
-        color = ""
-
-        nick = weechat.nicklist_search_nick(self.buffer, "", user.nick)
-        weechat.nicklist_remove_nick(self.buffer, nick)
-
-        if weechat.config_string_to_boolean(weechat.config_string(weechat.config_get("irc.look.color_nicks_in_nicklist"))):
-            if user.status == "online":
-                color = user.color
-            else:
-                color = weechat.config_string(weechat.config_get("weechat.color.nicklist_away"))
-
-        weechat.nicklist_add_nick(self.buffer, group, user.nick, color, "", color, 1)
-
-    def remove_empty_nick_groups(self):
-        root = weechat.hdata_pointer(weechat.hdata_get("buffer"), self.buffer, "nicklist_root")
-        group = weechat.hdata_pointer(weechat.hdata_get("nick_group"), root, "children")
-
-        while group:
-            if not weechat.hdata_pointer(weechat.hdata_get("nick_group"), group, "last_nick"):
-                # tried deleting or marking group as not visible via hdata_update but it doesn't seem to work
-                name = weechat.hdata_string(weechat.hdata_get("nick_group"), group, "name")
-                g = weechat.nicklist_search_group(self.buffer, "", name)
-                weechat.nicklist_remove_group(self.buffer, g)
-
-            group = weechat.hdata_pointer(weechat.hdata_get("nick_group"), group, "next_group")
-
-    def set_loading(self, loading):
-        self._is_loading = loading
-        self._update_buffer_name()
-
-    def is_loading(self):
-        return self._is_loading
-
-    def mute(self):
-        self._is_muted = True
-        self._update_buffer_name()
-
-        weechat.buffer_set(self.buffer, "notify", "1") # highlight only
-
-    def unmute(self):
-        self._is_muted = False
-        self._update_buffer_name()
-
-        # using "/buffer notify reset" doesn't seem to do the trick
-        buffer_full_name = weechat.buffer_get_string(self.buffer, "full_name")
-        weechat.command(self.buffer, "/mute /unset weechat.notify.{}".format(buffer_full_name))
-
-    def _get_nick_group(self, status):
-        name = NICK_GROUPS.get(status)
-        if not name:
-            name = NICK_GROUPS.get("unknown")
-
-        group = weechat.nicklist_search_group(self.buffer, "", name)
-        if not group:
-            group = weechat.nicklist_add_group(self.buffer, "", name, "weechat.color.nicklist_group", 1)
-
-        return group
-
-    def _format_buffer_name(self):
-        parent_buffer_name = weechat.buffer_get_string(self.server.buffer, "name")
-        # use "!" character so that the buffer gets sorted just after the server buffer and before all teams buffers
-        return "{}.!.{}".format(parent_buffer_name[:-1], self.name)
-
-    def _format_name(self, display_name, name):
-        final_name = display_name
-
-        name_override = config.get_value("look", "channel.{}".format(name))
-
-        if name_override:
-            final_name = name_override
-
-        return config.get_value("look", "channel_prefix_{}".format(self.type)) + final_name
+    def handle_lost_connection(self):
+        self.buffer.print("Connection lost.")
+        self.ws.close()
+        self.ws = None
 
     def unload(self):
-        weechat.buffer_close(self.buffer)
-        self.buffer = None
-
-class DirectMessagesChannel(ChannelBase):
-    def __init__(self, server, **kwargs):
-        super(DirectMessagesChannel, self).__init__(server, **kwargs)
-        self.user = self._get_user(kwargs["name"])
-        self._status = None
-
-    def set_status(self, status):
-        self._status = status
-        self._update_buffer_name()
-
-    def _update_buffer_name(self):
-        prefix = ""
-        if self._is_loading:
-            prefix += config.get_value("look", "channel_loading_indicator")
-
-        if NICK_GROUPS.get(self._status):
-            prefix += config.get_value("look", "channel_prefix_direct_{}".format(self._status))
-        else:
-            prefix += "?"
-
-        color = ""
-        if self._is_muted:
-            color = weechat.color(config.get_value("color", "channel_muted"))
-        if self._status != "online" and config.get_value("look", "buflist_color_away_nick"):
-            color += weechat.color("|" + weechat.config_string(weechat.config_get("weechat.color.nicklist_away")))
-
-        weechat.buffer_set(self.buffer, "short_name", color + prefix + self.name)
-
-    def _format_name(self, display_name, name):
-        return self._get_user(name).nick
-
-    def _get_user(self, name):
-        match = re.match("(\w+)__(\w+)", name)
-
-        user = self.server.users[match.group(1)]
-        if user == self.server.me:
-            user = self.server.users[match.group(2)]
-
-        return user
-
-class GroupChannel(ChannelBase):
-    def __init__(self, server, **kwargs):
-        super(GroupChannel, self).__init__(server, **kwargs)
-
-class PrivateChannel(ChannelBase):
-    def __init__(self, team, **kwargs):
-        self.team = team
-        super(PrivateChannel, self).__init__(team.server, **kwargs)
-
-    def _format_buffer_name(self):
-        parent_buffer_name = weechat.buffer_get_string(self.team.buffer, "name")
-        return "{}.{}".format(parent_buffer_name[:-1], self.name)
-
-class PublicChannel(ChannelBase):
-    def __init__(self, team, **kwargs):
-        self.team = team
-        super(PublicChannel, self).__init__(team.server, **kwargs)
-
-    def _format_buffer_name(self):
-        parent_buffer_name = weechat.buffer_get_string(self.team.buffer, "name")
-        return "{}.{}".format(parent_buffer_name[:-1], self.name)
-
-def channel_input_cb(data, buffer, input_data):
-    server = get_server_from_buffer(buffer)
-
-    post = {
-        "channel_id": weechat.buffer_get_string(buffer, "localvar_channel_id"),
-        "message": input_data,
-    }
-
-    run_post_post(post, server, "post_post_cb", buffer)
-
-    return weechat.WEECHAT_RC_OK
-
-def hydrate_channel_posts_cb(buffer, command, rc, out, err):
-    server = get_server_from_buffer(buffer)
-
-    if rc != 0:
-        server.print_error("An error occurred while hydrating channel")
-        return weechat.WEECHAT_RC_ERROR
-
-    channel = server.get_channel_from_buffer(buffer)
-
-    response = json.loads(out)
-
-    if not response["order"]:
-        channel.set_loading(False)
-        return weechat.WEECHAT_RC_OK
-
-    for post_id in reversed(response["order"]):
-        builded_post = Post(server, **response["posts"][post_id])
-        channel.write_post(builded_post)
-
-    if "" != response["next_post_id"]:
-        EVENTROUTER.enqueue_request(
-            "run_get_channel_posts_after",
-            builded_post.id, channel.id, server, "hydrate_channel_posts_cb", buffer
-        )
-    else:
-        channel.set_loading(False)
-
-    return weechat.WEECHAT_RC_OK
-
-def hydrate_channel_users_cb(data, command, rc, out, err):
-    server_id, channel_id, page = data.split("|")
-    page = int(page)
-    server = servers[server_id]
-    channel = server.get_channel(channel_id)
-
-    if rc != 0:
-        server.print_error("An error occurred while hydrating channel users")
-        return weechat.WEECHAT_RC_ERROR
-
-    response = json.loads(out)
-
-    if len(response) == 200:
-        EVENTROUTER.enqueue_request(
-            "run_get_channel_members",
-            channel.id, server, page+1, "hydrate_channel_users_cb", "{}|{}|{}".format(server_id, channel_id, page+1)
-        )
-
-    for user_data in response:
-        channel.add_user(user_data["user_id"])
-
-    return weechat.WEECHAT_RC_OK
-
-def load_channels_cb(data, command, rc, out, err):
-    server_id, page = data.split("|")
-    page = int(page)
-    server = servers[server_id]
-
-    if rc != 0:
-        server.print_error("An error occurred while updating channel mute status")
-        return weechat.WEECHAT_RC_ERROR
-
-    response = json.loads(out)
-
-    if len(response) == 100:
-        EVENTROUTER.enqueue_request(
-            "run_get_user_channel_members",
-            server, page+1, "load_channels_cb", "{}|{}".format(server_id, page+1)
-        )
-
-    for member_data in response:
-        channel = server.get_channel(member_data["channel_id"])
-        if channel:
-            channel.last_viewed_at = member_data["last_viewed_at"]
-
-            if member_data["notify_props"]["mark_unread"] == "all":
-                channel.unmute()
-            else:
-                channel.mute()
-
-            channel.load()
-
-    return weechat.WEECHAT_RC_OK
-
-def hydrate_channel_users_status_cb(data, command, rc, out, err):
-    server_id, channel_id = data.split("|")
-    server = servers[server_id]
-    channel = server.get_channel(channel_id)
-
-    if rc != 0:
-        server.print_error("An error occurred while hydrating channel users status")
-        return weechat.WEECHAT_RC_ERROR
-
-    response = json.loads(out)
-
-    for user_data in response:
-        user_id = user_data["user_id"]
-        if user_id not in channel.users:
-            continue
-        user = channel.users[user_id]
-        user.status = user_data["status"]
-
-    channel.update_nicklist()
-
-    return weechat.WEECHAT_RC_OK
-
-def update_direct_message_channels_name(server_id, command, rc, out, err):
-    server = servers[server_id]
-
-    if rc != 0:
-        server.print_error("An error occurred while updating direct message channels name")
-        return weechat.WEECHAT_RC_ERROR
-
-    response = json.loads(out)
-
-    for user_data in response:
-        channel = server.get_direct_messages_channel(user_data["user_id"])
-        if channel:
-            channel.set_status(user_data["status"])
-
-    return weechat.WEECHAT_RC_OK
-
-def update_custom_emojis(data, command, rc, out, err):
-    server_id, page = data.split("|")
-    page = int(page)
-    server = servers[server_id]
-
-    if rc != 0:
-        server.print_error("An error occurred while updating custom emojis")
-        return weechat.WEECHAT_RC_ERROR
-
-    response = json.loads(out)
-
-    for emoji in response:
-        server.custom_emojis.append(emoji["name"])
-
-    if len(response) == 150:
-        EVENTROUTER.enqueue_request(
-            "run_get_custom_emojis",
-            server, page+1, "update_custom_emojis", "{}|{}".format(server.id, page+1)
-        )
-
-    return weechat.WEECHAT_RC_OK
-
-def create_channel_from_channel_data(channel_data, server):
-    if channel_data["type"] == "D":
-        match = re.match("(\w+)__(\w+)", channel_data["name"])
-        user_1_id, user_2_id = match.group(1), match.group(2)
-        if user_1_id in server.closed_channels:
-            server.closed_channels[user_1_id] = channel_data["id"]
+        if self._is_unloading:
             return
-        if user_2_id in server.closed_channels:
-            server.closed_channels[user_2_id] = channel_data["id"]
-            return
-        if server.users[user_1_id].deleted or server.users[user_2_id].deleted:
-            return
+        self._is_unloading = True
 
-        channel = DirectMessagesChannel(server, **channel_data)
-        server.channels[channel.id] = channel
-    elif channel_data["type"] == "G":
-        if channel_data["id"] in server.closed_channels:
-            return
+        self.api.unload()
 
-        channel = GroupChannel(server, **channel_data)
-        server.channels[channel.id] = channel
-    else:
-        team = server.teams[channel_data["team_id"]]
+        if self.ws:
+            self.ws.close()
 
-        if channel_data["type"] == "P":
-            channel = PrivateChannel(team, **channel_data)
-        elif channel_data["type"] == "O":
-            channel = PublicChannel(team, **channel_data)
-        else:
-            server.print_error("Unknown channel type {}".format(channel_data["type"]))
-            channel = PublicChannel(team, **channel_data)
+        for hook in self._hooks:
+            hook.unload()
 
-        team.channels[channel.id] = channel
+        for channel in self.channels.values():
+            channel.unload()
+        for team in self.teams.values():
+            team.unload()
 
-    return channel
+        if self.buffer:
+            self.buffer.unload()
+            self.buffer = None
 
-def buffer_switch_cb(data, signal, buffer):
-    for server in servers.values():
-        channel = server.get_channel_from_buffer(buffer)
-        if channel and channel.users:
-            channel.mark_as_read()
-            EVENTROUTER.enqueue_request(
-                "run_post_users_status_ids",
-                list(channel.users.keys()), server, "hydrate_channel_users_status_cb", "{}|{}".format(server.id, channel.id)
+
+def command_2fa_response_cb(data, command, rc, out, err):
+    server_id = data
+    server = shared.servers[server_id]
+
+    if rc == weechat.WEECHAT_HOOK_PROCESS_RUNNING:
+        if err:
+            server.buffer.print(err)
+
+        if out:
+            server.api.user_login(
+                token_2fa=out,
+                callback=WeeChatCallback(connect_server_cb, ["login"]),
             )
-            break
-
-    return weechat.WEECHAT_RC_OK
-
-def chat_line_event_cb(data, signal, hashtable):
-    tags = hashtable["_chat_line_tags"].split(",")
-
-    for tag in tags:
-        if tag.startswith("post_id_"):
-            post_id = tag[8:]
-            break
-    else:
         return weechat.WEECHAT_RC_OK
 
-    buffer = hashtable["_buffer"]
-
-    if data == "insert_post_id":
-        weechat.command(buffer, "/input insert \\x20{}\\x20".format(post_id))
-    elif data == "delete":
-        weechat.command(buffer, "/input send /mattermost delete {}".format(post_id))
-    elif data == "reply":
-        weechat.command(buffer, "/cursor stop")
-        weechat.command(buffer, "/input delete_line")
-        weechat.command(buffer, "/input insert /mattermost reply {}\\x20".format(post_id))
-    elif data == "react":
-        weechat.command(buffer, "/cursor stop")
-        weechat.command(buffer, "/input delete_line")
-        weechat.command(buffer, "/input insert /mattermost react {} :".format(post_id))
-    elif data == "unreact":
-        weechat.command(buffer, "/cursor stop")
-        weechat.command(buffer, "/input delete_line")
-        weechat.command(buffer, "/input insert /mattermost unreact {} :".format(post_id))
-    elif data == "post_open":
-        weechat.command(buffer, "/cursor stop")
-
-        server = get_server_from_buffer(buffer)
-        channel = server.get_channel_from_buffer(buffer)
-        post = channel.posts[post_id]
-        post.open()
-
-    elif data.startswith("file_"):
-        for tag in tags:
-            if tag.startswith("file_id_"):
-                file_id = tag[8:]
-                break
-        else:
-            return weechat.WEECHAT_RC_OK
-
-        server = get_server_from_buffer(buffer)
-        channel = server.get_channel_from_buffer(buffer)
-        post = channel.posts[post_id]
-        file = post.files[file_id]
-
-        if data == "file_download":
-            file.download()
-        elif data == "file_open":
-            file.download(temporary=True, open=True)
+    if rc != 0:
+        server.buffer.print("Failed to retrieve 2FA token")
+        return weechat.WEECHAT_RC_ERROR
 
     return weechat.WEECHAT_RC_OK
 
-def handle_multiline_message_cb(data, modifier, buffer, string):
-    for server in servers.values():
-        if server.get_channel_from_buffer(buffer):
-            if "\n" in string and not string[0] == "/":
-                channel_input_cb(data, buffer, string)
-                return ""
-            return string
 
-    return string
+def ws_reconnection_loop_cb(server_id, remaining_calls):
+    server = shared.servers[server_id]
+    if server is not None and server.ws:
+        return weechat.WEECHAT_RC_OK
+
+    server.buffer.print("Reconnecting...")
+
+    try:
+        new_ws = ServerWebSocket(server)
+    except ServerWebSocketException:
+        server.buffer.print("Reconnection issue. Trying again in a few seconds...", error=True)
+        return weechat.WEECHAT_RC_ERROR
+
+    server.ws = new_ws
+    server.buffer.print("Reconnected.")
+    server.rehydrate_channels()
+
+    return weechat.WEECHAT_RC_OK
+
+
+def get_direct_channels_user_status_cb(server_id, remaining_calls):
+    server = shared.servers[server_id]
+    server.fetch_direct_channels_user_status()
+
+    return weechat.WEECHAT_RC_OK
+
+
+class Shared:
+    def __init__(self):
+        self.config = None
+        self.previous_channel = None
+        self.servers = {}
+        self.default_emojis = {}
+        self.platform = sys.platform
+        self.core_buffer = None
+
+
+shared = Shared()
+
+
+class Team:
+    def __init__(self, server, **kwargs):
+        self.server = server
+        self.id = kwargs["id"]
+        self.name = kwargs["name"]
+        self.display_name = kwargs["display_name"]
+        self.buffer = None
+        self.channels = {}
+
+        self._create_buffer()
+
+        self._register()
+
+        self._is_unloading = False
+
+    def _create_buffer(self):
+        parent_buffer_name = self.server.buffer.name[:-1]
+        # use "*" character so that the buffer is unique and gets sorted before all team buffers
+        buffer_name = f"{parent_buffer_name}.{self.display_name}*"
+
+        self.buffer = Buffer(
+            buffer_name,
+            {
+                "short_name": self.display_name,
+            },
+            {
+                "server": self.server.id,
+                "team": self.id,
+                "type": "server",
+            },
+        )
+
+    def _register(self):
+        self.server.register_team(self)
+
+    def _unregister(self):
+        self.server.unregister_team(self.id)
+
+    def register_channel(self, channel):
+        if channel.id in self.channels:
+            raise DuplicatedChannelError(channel.id)
+
+        self.channels[channel.id] = channel
+
+    def unregister_channel(self, channel_id):
+        if self._is_unloading:
+            return
+
+        if channel_id in self.channels:
+            del self.channels[channel_id]
+
+    def unload(self):
+        if self._is_unloading:
+            return
+        self._is_unloading = True
+
+        for channel in self.channels.values():
+            channel.unload()
+
+        self.buffer.unload()
+
+        self._unregister()
+
+
 
 class User:
     def __init__(self, **kwargs):
@@ -1661,1246 +4086,121 @@ class User:
         self.status = None
         self.deleted = kwargs["delete_at"] != 0
         self.color = weechat.info_get("nick_color_name", self.username)
+        self.is_me = False
 
     @property
     def nick(self):
         nick = self.username
 
-        if config.get_value("look", "nick_full_name") and self.first_name and self.last_name:
-            nick = "{} {}".format(self.first_name, self.last_name)
+        if shared.config.look.nick_full_name.value and self.first_name and self.last_name:
+            nick = f"{self.first_name} {self.last_name}"
 
         return nick
 
-class Server:
-    def __init__(self, id):
-        self.id = id
 
-        if not config.is_server_valid(id):
-            raise ValueError("Invalid server id {}".format(id))
 
-        self.url = config.get_server_value(id, "url").strip("/")
-        self.username = config.get_server_value(id, "username")
-        self.password = config.get_server_value(id, "password")
-        self.command_2fa = config.get_server_value(id, "command_2fa")
+def get_buffer_container_from_buffer_pointer(buffer_pointer):
+    channel = get_channel_from_buffer_pointer(buffer_pointer)
+    if channel:
+        return channel
 
-        if not self.url or not self.username or not self.password:
-            raise ValueError("Server {} is not fully configured".format(id))
+    team = get_team_from_buffer_pointer(buffer_pointer)
+    if team:
+        return team
 
-        self.token = ""
-        self.me = None
-        self.highlight_words = []
-        self.users = {}
-        self.teams = {}
-        self.buffer = None
-        self.channels = {}
-        self.worker = None
-        self.reconnection_loop_hook = ""
-        self.closed_channels = {}
-        self.custom_emojis = []
+    server = get_server_from_buffer_pointer(buffer_pointer)
+    if server:
+        return server
 
-        self._create_buffer()
+    return None
 
-    def _create_buffer(self):
-        # use "*" character so that the buffer is unique and gets sorted before all server buffers
-        buffer_name = "wee_most.{}*".format(self.id)
-        self.buffer = weechat.buffer_new(buffer_name, "", "", "", "")
-        weechat.buffer_set(self.buffer, "short_name", self.id)
-        weechat.buffer_set(self.buffer, "localvar_set_server_id", self.id)
-        weechat.buffer_set(self.buffer, "localvar_set_type", "server")
 
-        buffer_merge(self.buffer)
-
-    def init_me(self, **kwargs):
-        self.me = User(**kwargs)
-        self.me.color = weechat.config_string(weechat.config_get("weechat.color.chat_nick_self"))
-
-        if kwargs["notify_props"]["first_name"] == "true":
-            self.highlight_words.append(kwargs["first_name"])
-
-        if kwargs["notify_props"]["channel"] == "true":
-            self.highlight_words.extend(mentions)
-
-        if kwargs["notify_props"]["mention_keys"]:
-            self.highlight_words.extend(kwargs["notify_props"]["mention_keys"].split(","))
-
-    def print(self, message):
-        weechat.prnt(self.buffer, message)
-
-    def print_error(self, message):
-        weechat.prnt(self.buffer, weechat.prefix("error") + message)
-
-    def get_channel(self, channel_id):
-        if channel_id in self.channels:
-            return self.channels[channel_id]
-
-        for team in self.teams.values():
-            if channel_id in team.channels:
-                return team.channels[channel_id]
-
-        return None
-
-    def get_channel_from_buffer(self, buffer):
-        channel_id = weechat.buffer_get_string(buffer, "localvar_channel_id")
-
-        if not channel_id:
-            return None
-
-        if channel_id in self.channels:
-            return self.channels[channel_id]
-
-        for team in self.teams.values():
-            if channel_id in team.channels:
-                return team.channels[channel_id]
-
-        return None
-
-    def remove_channel(self, channel_id):
-        if channel_id in self.channels:
-            del self.channels[channel_id]
-            return
-
-        for team in self.teams.values():
-            if channel_id in team.channels:
-                del team.channels[channel_id]
-                return
-
-    def get_direct_messages_channels(self):
-        channels = []
-
-        for channel in self.channels.values():
-            if isinstance(channel, DirectMessagesChannel):
-                channels.append(channel)
-
-        return channels
-
-    def get_direct_messages_channel(self, user_id):
-        for channel in self.channels.values():
-            if isinstance(channel, DirectMessagesChannel) and channel.user.id == user_id:
-                return channel
-
-    def fetch_direct_message_channels_user_status(self, channel=None):
-        user_ids = []
-
-        if channel:
-            user_ids.append(channel.user.id)
-        else:
-            for channel in self.get_direct_messages_channels():
-                user_ids.append(channel.user.id)
-
-        EVENTROUTER.enqueue_request(
-            "run_post_users_status_ids",
-            user_ids, self, "update_direct_message_channels_name", self.id
-        )
-
-    def get_post(self, post_id):
-        for channel in self.channels.values():
-            if post_id in channel.posts:
-                return channel.posts[post_id]
-
-        for team in self.teams.values():
-            for channel in team.channels.values():
-                if post_id in channel.posts:
-                    return channel.posts[post_id]
-
-        return None
-
-    def is_connected(self):
-        return self.worker
-
-    def add_team(self, team):
-        self.teams[team.id] = team
-
-    def retrieve_2fa_token(self):
-        try:
-            out = subprocess.check_output(self.command_2fa, shell=True)
-        except (subprocess.CalledProcessError):
-            self.print_error("Failed to retrieve 2FA token")
-            return ""
-
-        return out.decode("utf-8")
-
-    def unload(self):
-        self.print("Unloading server")
-
-        if self.worker:
-            close_worker(self.worker)
-        if self.reconnection_loop_hook:
-            weechat.unhook(self.reconnection_loop_hook)
-
-        for channel in self.channels.values():
-            channel.unload()
-        for team in self.teams.values():
-            team.unload()
-        weechat.buffer_close(self.buffer)
-        self.buffer = None
-        self.channels = {}
-        self.teams = {}
-
-class Team:
-    def __init__(self, server, **kwargs):
-        self.server = server
-        self.id = kwargs["id"]
-        self.name = kwargs["name"]
-        self.display_name= kwargs["display_name"]
-        self.buffer = None
-        self.channels = {}
-
-        self._create_buffer()
-
-    def _create_buffer(self):
-        parent_buffer_name = weechat.buffer_get_string(self.server.buffer, "name")[:-1]
-        # use "*" character so that the buffer is unique and gets sorted before all team buffers
-        buffer_name = "{}.{}*".format(parent_buffer_name, self.display_name)
-        self.buffer = weechat.buffer_new(buffer_name, "", "", "", "")
-
-        weechat.buffer_set(self.buffer, "short_name", self.display_name)
-        weechat.buffer_set(self.buffer, "localvar_set_server_id", self.server.id)
-        weechat.buffer_set(self.buffer, "localvar_set_type", "server")
-
-        buffer_merge(self.buffer)
-
-    def unload(self):
-        for channel in self.channels.values():
-            channel.unload()
-        weechat.buffer_close(self.buffer)
-        self.channels = {}
-        self.buffer = None
-
-def buffer_merge(buffer):
-    if weechat.config_string(weechat.config_get("irc.look.server_buffer")) == "merge_with_core":
-        weechat.buffer_merge(buffer, weechat.buffer_search_main())
-    else:
-        weechat.buffer_unmerge(buffer, 0)
-
-def config_server_buffer_cb(data, key, value):
-    for server in servers.values():
-        buffer_merge(server.buffer)
-        for team in server.teams.values():
-            buffer_merge(team.buffer)
-    return weechat.WEECHAT_RC_OK
-
-def get_server_from_buffer(buffer):
-    server_id = weechat.buffer_get_string(buffer, "localvar_server_id")
+def get_server_from_buffer_pointer(buffer_pointer):
+    server_id = weechat.buffer_get_string(buffer_pointer, "localvar_server")
 
     if not server_id:
         return None
 
-    return servers[server_id]
+    try:
+        return shared.servers[server_id]
+    except KeyError:
+        return None
 
-def get_buffer_user_status_cb(data, remaining_calls):
-    buffer = weechat.current_buffer()
 
-    for server in servers.values():
-        channel = server.get_channel_from_buffer(buffer)
-        if channel and channel.users:
-            EVENTROUTER.enqueue_request(
-                "run_post_users_status_ids",
-                list(channel.users.keys()), server, "hydrate_channel_users_status_cb", "{}|{}".format(server.id, channel.id)
-            )
-            break
+def get_team_from_buffer_pointer(buffer_pointer):
+    server = get_server_from_buffer_pointer(buffer_pointer)
 
-    return weechat.WEECHAT_RC_OK
+    if not server:
+        return None
 
-def get_direct_message_channels_user_status_cb(data, remaining_calls):
-    for server in servers.values():
-        server.fetch_direct_message_channels_user_status()
+    team_id = weechat.buffer_get_string(buffer_pointer, "localvar_team")
 
-    return weechat.WEECHAT_RC_OK
+    if not team_id:
+        return None
 
-def connect_server_team_channel(channel_id, server):
-    EVENTROUTER.enqueue_request(
-        "run_get_channel",
-        channel_id, server, "connect_server_team_channel_cb", server.id
-    )
+    try:
+        return server.teams[team_id]
+    except KeyError:
+        return None
 
-def connect_server_team_channel_cb(server_id, command, rc, out, err):
-    server = servers[server_id]
 
-    if rc != 0:
-        server.print_error("An error occurred while connecting team channel")
-        return weechat.WEECHAT_RC_ERROR
+def get_channel_from_buffer_pointer(buffer_pointer):
+    server = get_server_from_buffer_pointer(buffer_pointer)
 
-    channel_data = json.loads(out)
-    if server.get_channel(channel_data["id"]):
-        return weechat.WEECHAT_RC_OK
-    channel = create_channel_from_channel_data(channel_data, server)
+    if not server:
+        return None
 
-    if isinstance(channel, DirectMessagesChannel):
-        server.fetch_direct_message_channels_user_status(channel)
+    channel_id = weechat.buffer_get_string(buffer_pointer, "localvar_channel")
 
-    # this is only used for channel appearing so shouldn't be muted immediately
-    channel.load()
+    if not channel_id:
+        return None
 
-    return weechat.WEECHAT_RC_OK
+    try:
+        return server.get_channel(channel_id)
+    except ChannelNotFoundError:
+        return None
 
-def connect_server_team_channels_cb(server_id, command, rc, out, err):
-    server = servers[server_id]
 
-    if rc != 0:
-        server.print_error("An error occurred while connecting team channels")
-        return weechat.WEECHAT_RC_ERROR
+def colorize(sentence, color):
+    return f"{weechat.color(color)}{sentence}{weechat.color('reset')}"
 
-    response = json.loads(out)
-    for channel_data in response:
-        if server.get_channel(channel_data["id"]):
-            continue
-        create_channel_from_channel_data(channel_data, server)
 
-    server.fetch_direct_message_channels_user_status()
+def get_buffer_to_merge_with():
+    if shared.config.look.server_buffer.value == "merge_with_core":
+        return shared.core_buffer
+    elif shared.config.look.server_buffer.value == "merge_without_core":
+        common_buffer = None
+        for server in shared.servers.values():
+            if not server.is_connected():
+                continue
+            # use the server buffer with the lowest number
+            # this is more stable than choosing by minimum id for example
+            # because the number increase with new servers and teams being added
+            if not common_buffer or server.buffer.number < common_buffer.number:
+                common_buffer = server.buffer
 
-    EVENTROUTER.enqueue_request(
-        "run_get_user_channel_members",
-        server, 0, "load_channels_cb", "{}|0".format(server.id)
-    )
+        return common_buffer
 
-    return weechat.WEECHAT_RC_OK
 
-def connect_server_users_cb(data, command, rc, out, err):
-    server_id, page = data.split("|")
-    page = int(page)
-    server = servers[server_id]
-
-    if rc != 0:
-        server.print_error("An error occurred while connecting users")
-        return weechat.WEECHAT_RC_ERROR
-
-    response = json.loads(out)
-    for user in response:
-        if user["id"] == server.me.id:
-            server.users[user["id"]] = server.me
-        else:
-            server.users[user["id"]] = User(**user)
-
-    if len(response) == 200:
-        EVENTROUTER.enqueue_request(
-            "run_get_users",
-            server, page+1, "connect_server_users_cb", "{}|{}".format(server.id, page+1)
-        )
+def open_file(path):
+    if shared.platform == "darwin":
+        WeeChatHookProcess(f'open "{path}"')
     else:
-        EVENTROUTER.enqueue_request(
-            "run_get_user_teams",
-            server, "connect_server_teams_cb", server.id
-        )
+        WeeChatHookProcess(f'xdg-open "{path}"')
 
-    return weechat.WEECHAT_RC_OK
 
-def connect_server_preferences_cb(server_id, command, rc, out, err):
-    server = servers[server_id]
-
-    if rc != 0:
-        server.print_error("An error occurred while connecting preferences")
-        return weechat.WEECHAT_RC_ERROR
-
-    response = json.loads(out)
-
-    for pref in response:
-        if pref["category"] in ["direct_channel_show", "group_channel_show"] and pref["value"] == "false":
-            server.closed_channels[pref["name"]] = None # will contain channel id if encountered later
-
-    return weechat.WEECHAT_RC_OK
-
-def connect_server_teams_cb(server_id, command, rc, out, err):
-    server = servers[server_id]
-
-    if rc != 0:
-        server.print_error("An error occurred while connecting teams")
-        return weechat.WEECHAT_RC_ERROR
-
-    response = json.loads(out)
-
-    for team_data in response:
-        team = Team(server, **team_data)
-        server.add_team(team)
-
-        EVENTROUTER.enqueue_request(
-            "run_get_user_team_channels",
-            team.id, server, "connect_server_team_channels_cb", server.id
-        )
-
-    return weechat.WEECHAT_RC_OK
-
-def connect_server_team_cb(server_id, command, rc, out, err):
-    server = servers[server_id]
-
-    if rc != 0:
-        server.print_error("An error occurred while connecting team")
-        return weechat.WEECHAT_RC_ERROR
-
-    team_data = json.loads(out)
-
-    team = Team(server, **team_data)
-    server.add_team(team)
-
-    EVENTROUTER.enqueue_request(
-        "run_get_user_team_channels",
-        team.id, server, "connect_server_team_channels_cb", server.id
-    )
-
-    return weechat.WEECHAT_RC_OK
-
-def new_user_cb(server_id, command, rc, out, err):
-    server = servers[server_id]
-
-    if rc != 0:
-        server.print_error("An error occurred while adding a new user")
-        return weechat.WEECHAT_RC_ERROR
-
-    response = json.loads(out)
-    server.users[response["id"]] = User(**response)
-
-    return weechat.WEECHAT_RC_OK
-
-def connect_server_cb(server_id, command, rc, out, err):
-    server = servers[server_id]
-
-    if rc != 0:
-        server.print_error("An error occurred while connecting")
-        return weechat.WEECHAT_RC_ERROR
-
-    token_search = re.search("[tT]oken: (\w*)", out)
-
-    out = out.splitlines()[-1] # we remove the headers line
-    response = json.loads(out)
-
-    server.token = token_search.group(1)
-    server.init_me(**response)
-
-    try:
-        worker = Worker(server)
-    except:
-        server.print_error("An error occurred while creating the websocket worker")
-        return weechat.WEECHAT_RC_ERROR
-
-    reconnection_loop_hook = weechat.hook_timer(5 * 1000, 0, 0, "reconnection_loop_cb", server.id)
-
-    server.worker = worker
-    server.reconnection_loop_hook = reconnection_loop_hook
-
-    server.print("Connected to {}".format(server_id))
-
-    EVENTROUTER.enqueue_request(
-        "run_get_custom_emojis",
-        server, 0, "update_custom_emojis", "{}|0".format(server.id)
-    )
-
-    EVENTROUTER.enqueue_request(
-        "run_get_users",
-        server, 0, "connect_server_users_cb", "{}|0".format(server.id)
-    )
-
-    EVENTROUTER.enqueue_request(
-        "run_get_preferences",
-        server, "connect_server_preferences_cb", server.id
-    )
-
-    return weechat.WEECHAT_RC_OK
-
-def connect_server(server_id):
-    if server_id in servers:
-        server = servers[server_id]
-
-        if server != None and server.is_connected():
-            server.print_error("Already connected")
-            return weechat.WEECHAT_RC_ERROR
-
-        if server != None:
-            server.unload()
-            servers.pop(server_id)
-
-    try:
-        server = Server(server_id)
-    except ValueError as ve:
-        weechat.prnt("", weechat.prefix("error") + str(ve))
-        return weechat.WEECHAT_RC_ERROR
-
-    server.print("Connecting to {}".format(server_id))
-
-    servers[server_id] = server
-
-    EVENTROUTER.enqueue_request(
-        "run_user_login",
-        server, "connect_server_cb", server.id
-    )
-
-    return weechat.WEECHAT_RC_OK
-
-def disconnect_server(server_id):
-    server = servers[server_id]
-
-    if not server.is_connected():
-        server.print_error("Not connected")
-        return weechat.WEECHAT_RC_ERROR
-
-    rc = logout_user(server)
-
-    if rc == weechat.WEECHAT_RC_OK:
-        server.unload()
-        servers.pop(server_id)
-
-    return rc
-
-def singularity_cb(buffer, command, rc, out, err):
-    server = get_server_from_buffer(buffer)
-
-    if rc != 0:
-        server.print_error("An error occurred while performing a request")
-        return weechat.WEECHAT_RC_ERROR
-
-    return weechat.WEECHAT_RC_OK
-
-def build_buffer_cb_data(url, cb, cb_data):
-    return "{}|{}|{}".format(url, cb, cb_data)
-
-class EventRouter:
-    def __init__(self):
-        self.enqueued_requests = []
-        self.response_buffers = {}
-
-    def enqueue_request(self, method, *params):
-        self.enqueued_requests.append([method, params])
-
-    def handle_next(self):
-        if not self.enqueued_requests:
-            return
-
-        request = self.enqueued_requests.pop(0)
-        eval(request[0])(*request[1])
-
-    def buffered_response_cb(self, data, command, rc, out, err):
-        arg_search = re.search("([^\|]*)\|([^\|]*)\|(.*)", data)
-        response_buffer_name = arg_search.group(1)
-        real_cb = arg_search.group(2)
-        real_data = arg_search.group(3)
-
-        if not response_buffer_name in self.response_buffers:
-            self.response_buffers[response_buffer_name] = ""
-
-        if rc == weechat.WEECHAT_HOOK_PROCESS_RUNNING:
-            self.response_buffers[response_buffer_name] += out
-            return weechat.WEECHAT_RC_OK
-
-        response = self.response_buffers[response_buffer_name] + out
-        del self.response_buffers[response_buffer_name]
-
-        return eval(real_cb)(real_data, command, rc, response, err)
-
-def handle_queued_request_cb(data, remaining_calls):
-    EVENTROUTER.handle_next()
-    return weechat.WEECHAT_RC_OK
-
-def run_get_user_teams(server, cb, cb_data):
-    url = server.url + "/api/v4/users/me/teams"
-    weechat.hook_process_hashtable(
-        "url:" + url,
-        {
-            "failonerror": "1",
-            "httpheader": "Authorization: Bearer " + server.token,
-        },
-        REQUEST_TIMEOUT_MS,
-        "buffered_response_cb",
-        build_buffer_cb_data(url, cb, cb_data)
-    )
-
-def run_get_team(team_id, server, cb, cb_data):
-    url = server.url + "/api/v4/teams/{}".format(team_id)
-    weechat.hook_process_hashtable(
-        "url:" + url,
-        {
-            "failonerror": "1",
-            "httpheader": "Authorization: Bearer " + server.token,
-        },
-        REQUEST_TIMEOUT_MS,
-        "buffered_response_cb",
-        build_buffer_cb_data(url, cb, cb_data)
-    )
-
-def run_get_users(server, page, cb, cb_data):
-    url = server.url + "/api/v4/users?per_page=200&page={}".format(str(page))
-    weechat.hook_process_hashtable(
-        "url:" + url,
-        {
-            "failonerror": "1",
-            "httpheader": "Authorization: Bearer " + server.token,
-        },
-        REQUEST_TIMEOUT_MS,
-        "buffered_response_cb",
-        build_buffer_cb_data(url, cb, cb_data)
-    )
-
-def run_get_user(server, user_id, cb, cb_data):
-    url = server.url + "/api/v4/users/{}".format(user_id)
-    weechat.hook_process_hashtable(
-        "url:" + url,
-        {
-            "failonerror": "1",
-            "httpheader": "Authorization: Bearer " + server.token,
-        },
-        REQUEST_TIMEOUT_MS,
-        "buffered_response_cb",
-        build_buffer_cb_data(url, cb, cb_data)
-    )
-
-def run_get_custom_emojis(server, page, cb, cb_data):
-    url = server.url + "/api/v4/emoji?per_page=150&page={}".format(str(page))
-    weechat.hook_process_hashtable(
-        "url:" + url,
-        {
-            "failonerror": "1",
-            "httpheader": "Authorization: Bearer " + server.token,
-        },
-        REQUEST_TIMEOUT_MS,
-        "buffered_response_cb",
-        build_buffer_cb_data(url, cb, cb_data)
-    )
-
-# Logging out synchronously for usage in shutdown function
-def logout_user(server):
-    url = server.url + "/api/v4/users/logout"
-    req = urllib.request.Request(url)
-    req.add_header("Authorization", "Bearer " + server.token)
-
-    try:
-        urllib.request.urlopen(req, b'', 10 * 1000)
-    except:
-        server.print_error("An error occurred while disconnecting")
-        return weechat.WEECHAT_RC_ERROR
-
-    server.print("Disconnected")
-    return weechat.WEECHAT_RC_OK
-
-def run_user_login(server, cb, cb_data):
-    url = server.url + "/api/v4/users/login"
-    params = {
-        "login_id": server.username,
-        "password": server.password,
-    }
-
-    if server.command_2fa:
-        token = server.retrieve_2fa_token()
-        if not token:
-            return weechat.WEECHAT_RC_ERROR
-        params["token"] = token
-
-    weechat.hook_process_hashtable(
-        "url:" + url,
-        {
-            "failonerror": "1",
-            "postfields": json.dumps(params),
-            "header": "1",
-        },
-        REQUEST_TIMEOUT_MS,
-        "buffered_response_cb",
-        build_buffer_cb_data(url, cb, cb_data)
-    )
-
-def run_get_channel(channel_id, server, cb, cb_data):
-    url = server.url + "/api/v4/channels/{}".format(channel_id)
-    weechat.hook_process_hashtable(
-        "url:" + url,
-        {
-            "failonerror": "1",
-            "httpheader": "Authorization: Bearer " + server.token,
-        },
-        REQUEST_TIMEOUT_MS,
-        "buffered_response_cb",
-        build_buffer_cb_data(url, cb, cb_data)
-    )
-
-def run_get_user_team_channels(team_id, server, cb, cb_data):
-    url = server.url + "/api/v4/users/me/teams/{}/channels".format(team_id)
-    weechat.hook_process_hashtable(
-        "url:" + url,
-        {
-            "failonerror": "1",
-            "httpheader": "Authorization: Bearer " + server.token,
-        },
-        REQUEST_TIMEOUT_MS,
-        "buffered_response_cb",
-        build_buffer_cb_data(url, cb, cb_data)
-    )
-
-def run_post_post(post, server, cb, cb_data):
-    url = server.url + "/api/v4/posts"
-    params = {
-        "channel_id": post["channel_id"],
-        "message": post["message"],
-    }
-
-    if "root_id" in post:
-        params["root_id"] = post["root_id"]
-
-    weechat.hook_process_hashtable(
-        "url:" + url,
-        {
-            "failonerror": "1",
-            "httpheader": "Authorization: Bearer " + server.token,
-            "postfields": json.dumps(params),
-        },
-        REQUEST_TIMEOUT_MS,
-        "buffered_response_cb",
-        build_buffer_cb_data(url, cb, cb_data)
-    )
-
-def run_post_command(team_id, channel_id, command, server, cb, cb_data):
-    url = server.url + "/api/v4/commands/execute"
-    params = {
-        "channel_id": channel_id,
-        "team_id": team_id,
-        "command": command,
-    }
-
-    weechat.hook_process_hashtable(
-        "url:" + url,
-        {
-            "failonerror": "1",
-            "httpheader": "Authorization: Bearer " + server.token,
-            "postfields": json.dumps(params),
-        },
-        REQUEST_TIMEOUT_MS,
-        "buffered_response_cb",
-        build_buffer_cb_data(url, cb, cb_data)
-    )
-
-def run_get_channel_posts_around_oldest_unread(channel_id, server, cb, cb_data):
-    url = server.url + "/api/v4/users/me/channels/{}/posts/unread".format(channel_id)
-    weechat.hook_process_hashtable(
-        "url:" + url,
-        {
-            "failonerror": "1",
-            "httpheader": "Authorization: Bearer " + server.token,
-        },
-        REQUEST_TIMEOUT_MS,
-        "buffered_response_cb",
-        build_buffer_cb_data(url, cb, cb_data)
-    )
-
-def run_get_channel_posts_after(post_id, channel_id, server, cb, cb_data):
-    if post_id:
-        url = server.url + "/api/v4/channels/{}/posts?after={}".format(channel_id, post_id)
+def open_url(url):
+    if shared.platform == "darwin":
+        WeeChatHookProcess(f'open "{url}"')
     else:
-        url = server.url + "/api/v4/channels/{}/posts".format(channel_id)
+        WeeChatHookProcess(f'xdg-open "{url}"')
 
-    weechat.hook_process_hashtable(
-        "url:" + url,
-        {
-            "failonerror": "1",
-            "httpheader": "Authorization: Bearer " + server.token,
-        },
-        REQUEST_TIMEOUT_MS,
-        "buffered_response_cb",
-        build_buffer_cb_data(url, cb, cb_data)
-    )
 
-def run_get_channel_members(channel_id, server, page, cb, cb_data):
-    url = server.url + "/api/v4/channels/{}/members?per_page=200&page={}".format(channel_id, str(page))
-    weechat.hook_process_hashtable(
-        "url:" + url,
-        {
-            "failonerror": "1",
-            "httpheader": "Authorization: Bearer " + server.token,
-        },
-        REQUEST_TIMEOUT_MS,
-        "buffered_response_cb",
-        build_buffer_cb_data(url, cb, cb_data)
-    )
+WeeChatCallback.set_store(globals())
 
-def run_get_user_channel_members(server, page, cb, cb_data):
-    url = server.url + "/api/v4/users/me/channel_members?pageSize=100&page={}".format(str(page))
-    weechat.hook_process_hashtable(
-        "url:" + url,
-        {
-            "failonerror": "1",
-            "httpheader": "Authorization: Bearer " + server.token,
-        },
-        REQUEST_TIMEOUT_MS,
-        "buffered_response_cb",
-        build_buffer_cb_data(url, cb, cb_data)
-    )
+setup()
 
-def run_post_users_status_ids(user_ids, server, cb, cb_data):
-    url = server.url + "/api/v4/users/status/ids"
-    weechat.hook_process_hashtable(
-        "url:" + url,
-        {
-            "postfields": json.dumps(user_ids),
-            "failonerror": "1",
-            "httpheader": "Authorization: Bearer " + server.token,
-        },
-        REQUEST_TIMEOUT_MS,
-        "buffered_response_cb",
-        build_buffer_cb_data(url, cb, cb_data)
-    )
-
-def run_post_channel_view(channel_id, server, cb, cb_data):
-    url = server.url + "/api/v4/channels/members/me/view"
-    params = {
-        "channel_id": channel_id,
-    }
-
-    weechat.hook_process_hashtable(
-        "url:" + url,
-        {
-            "postfields": json.dumps(params),
-            "failonerror": "1",
-            "httpheader": "Authorization: Bearer " + server.token,
-        },
-        REQUEST_TIMEOUT_MS,
-        "buffered_response_cb",
-        build_buffer_cb_data(url, cb, cb_data)
-    )
-
-def run_post_reaction(emoji_name, post_id, server, cb, cb_data):
-    url = server.url + "/api/v4/reactions"
-    params = {
-        "user_id": server.me.id,
-        "post_id": post_id,
-        "emoji_name": emoji_name,
-        "create_at": int(time.time() * 1000),
-    }
-
-    weechat.hook_process_hashtable(
-        "url:" + url,
-        {
-            "postfields": json.dumps(params),
-            "failonerror": "1",
-            "httpheader": "Authorization: Bearer " + server.token,
-        },
-        REQUEST_TIMEOUT_MS,
-        "buffered_response_cb",
-        build_buffer_cb_data(url, cb, cb_data)
-    )
-
-def run_delete_reaction(emoji_name, post_id, server, cb, cb_data):
-    url = server.url + "/api/v4/users/me/posts/{}/reactions/{}".format(post_id, emoji_name)
-
-    weechat.hook_process_hashtable(
-        "url:" + url,
-        {
-            "customrequest": "DELETE",
-            "failonerror": "1",
-            "httpheader": "Authorization: Bearer " + server.token,
-        },
-        REQUEST_TIMEOUT_MS,
-        "buffered_response_cb",
-        build_buffer_cb_data(url, cb, cb_data)
-    )
-
-def run_delete_post(post_id, server, cb, cb_data):
-    url = server.url + "/api/v4/posts/{}".format(post_id)
-
-    weechat.hook_process_hashtable(
-        "url:" + url,
-        {
-            "customrequest": "DELETE",
-            "failonerror": "1",
-            "httpheader": "Authorization: Bearer " + server.token,
-        },
-        REQUEST_TIMEOUT_MS,
-        "buffered_response_cb",
-        build_buffer_cb_data(url, cb, cb_data)
-    )
-
-def run_get_file(file_id, file_out_path, server, cb, cb_data):
-    url = server.url + "/api/v4/files/{}".format(file_id)
-
-    weechat.hook_process_hashtable(
-        "url:" + url,
-        {
-            "failonerror": "1",
-            "file_out": file_out_path,
-            "httpheader": "Authorization: Bearer " + server.token,
-        },
-        REQUEST_TIMEOUT_MS,
-        "buffered_response_cb",
-        build_buffer_cb_data(url, cb, cb_data)
-    )
-
-def run_get_preferences(server, cb, cb_data):
-    url = server.url + "/api/v4/users/me/preferences"
-
-    weechat.hook_process_hashtable(
-        "url:" + url,
-        {
-            "failonerror": "1",
-            "httpheader": "Authorization: Bearer " + server.token,
-        },
-        REQUEST_TIMEOUT_MS,
-        "buffered_response_cb",
-        build_buffer_cb_data(url, cb, cb_data)
-    )
-
-class Worker:
-    def __init__(self, server):
-        self.last_ping_time = 0
-        self.last_pong_time = 0
-
-        url = server.url.replace("http", "ws", 1) + "/api/v4/websocket"
-        self.ws = create_connection(url)
-        self.ws.sock.setblocking(0)
-
-        params = {
-            "seq": 1,
-            "action": "authentication_challenge",
-            "data": {
-                "token": server.token,
-            }
-        }
-
-        self.hook_data_read = weechat.hook_fd(self.ws.sock.fileno(), 1, 0, 0, "receive_ws_callback", server.id)
-        self.ws.send(json.dumps(params))
-
-        self.hook_ping = weechat.hook_timer(5 * 1000, 0, 0, "ws_ping_cb", server.id)
-
-def rehydrate_server_buffer(server, buffer):
-    channel = server.get_channel_from_buffer(buffer)
-    if not channel:
-        return
-    channel.set_loading(True)
-
-    EVENTROUTER.enqueue_request(
-        "run_get_channel_posts_after",
-        channel.last_post_id, channel.id, server, "hydrate_channel_posts_cb", buffer
-    )
-
-def rehydrate_server_buffers(server):
-    server.print("Syncing...")
-    for channel in server.channels.values():
-        rehydrate_server_buffer(server, channel.buffer)
-    for team in server.teams.values():
-        for channel in team.channels.values():
-            rehydrate_server_buffer(server, channel.buffer)
-
-def reconnection_loop_cb(server_id, remaining_calls):
-    server = servers[server_id]
-    if server != None and server.is_connected():
-        return weechat.WEECHAT_RC_OK
-
-    server.print("Reconnecting...")
-
-    try:
-        new_worker = Worker(server)
-    except:
-        server.print_error("Reconnection issue. Trying again in a few seconds...")
-        return weechat.WEECHAT_RC_ERROR
-
-    server.worker = new_worker
-    server.print("Reconnected.")
-    rehydrate_server_buffers(server)
-    return weechat.WEECHAT_RC_OK
-
-def close_worker(worker):
-    weechat.unhook(worker.hook_data_read)
-    weechat.unhook(worker.hook_ping)
-    worker.ws.close()
-
-def handle_lost_connection(server):
-    server.print("Connection lost.")
-    close_worker(server.worker)
-    server.worker = None
-
-def ws_ping_cb(server_id, remaining_calls):
-    server = servers[server_id]
-    worker = server.worker
-
-    if worker.last_pong_time < worker.last_ping_time:
-        handle_lost_connection(server)
-        return weechat.WEECHAT_RC_OK
-
-    try:
-        worker.ws.ping()
-        worker.last_ping_time = time.time()
-        server.worker = worker
-    except (WebSocketConnectionClosedException, socket.error) as e:
-        handle_lost_connection(server)
-
-    return weechat.WEECHAT_RC_OK
-
-def handle_posted_message(server, data, broadcast):
-    post = json.loads(data["post"])
-
-    if data["team_id"] and data["team_id"] not in server.teams:
-        return
-
-    channel = server.get_channel(broadcast["channel_id"])
-    if not channel or channel.is_loading():
-        return
-
-    post = Post(server, **post)
-    channel.write_post(post)
-
-    if channel.buffer == weechat.current_buffer():
-        post.channel.mark_as_read()
-
-def handle_reaction_added_message(server, data, broadcast):
-    reaction_data = json.loads(data["reaction"])
-
-    channel = server.get_channel(broadcast["channel_id"])
-    if not channel or reaction_data["post_id"] not in channel.posts:
-        return
-
-    post = channel.posts[reaction_data["post_id"]]
-    post.add_reaction(Reaction(server, **reaction_data))
-    channel.update_post(post)
-
-def handle_reaction_removed_message(server, data, broadcast):
-    reaction_data = json.loads(data["reaction"])
-
-    channel = server.get_channel(broadcast["channel_id"])
-    if not channel or reaction_data["post_id"] not in channel.posts:
-        return
-
-    post = channel.posts[reaction_data["post_id"]]
-    post.remove_reaction(Reaction(server, **reaction_data))
-    channel.update_post(post)
-
-def handle_post_edited_message(server, data, broadcast):
-    post_data = json.loads(data["post"])
-    post = Post(server, **post_data)
-    if server.get_post(post.id) is not None:
-        post.channel.edit_post(post)
-
-def handle_post_deleted_message(server, data, broadcast):
-    post_data = json.loads(data["post"])
-    post = Post(server, **post_data)
-    if server.get_post(post.id) is not None:
-        post.channel.remove_post(post.id)
-
-def handle_channel_created_message(server, data, broadcast):
-    connect_server_team_channel(broadcast["channel_id"], server)
-
-def handle_channel_member_updated_message(server, data, broadcast):
-    channel_member_data = json.loads(data["channelMember"])
-    if channel_member_data["user_id"] == server.me.id:
-        channel = server.get_channel(channel_member_data["channel_id"])
-        if channel:
-            if channel_member_data["notify_props"]["mark_unread"] == "all":
-                channel.unmute()
-            else:
-                channel.mute()
-
-def handle_channel_updated_message(server, data, broadcast):
-    channel_data = json.loads(data["channel"])
-    channel = server.get_channel(channel_data["id"])
-    if not channel:
-        return
-    channel.update_properties(channel_data)
-
-def handle_channel_viewed_message(server, data, broadcast):
-    channel = server.get_channel(data["channel_id"])
-
-    if channel:
-        weechat.buffer_set(channel.buffer, "unread", "-")
-        weechat.buffer_set(channel.buffer, "hotlist", "-1")
-
-        channel.last_read_post_id = channel.last_post_id
-        channel.last_viewed_at = int(time.time() * 1000)
-
-def handle_user_added_message(server, data, broadcast):
-    if data["user_id"] == server.me.id: # we are geing invited
-        connect_server_team_channel(broadcast["channel_id"], server)
-    else:
-        channel = server.get_channel(broadcast["channel_id"])
-        if channel:
-            channel.add_user(data["user_id"])
-
-def handle_direct_added_message(server, data, broadcast):
-    connect_server_team_channel(broadcast["channel_id"], server)
-
-def handle_group_added_message(server, data, broadcast):
-    connect_server_team_channel(broadcast["channel_id"], server)
-
-def handle_new_user_message(server, data, broadcast):
-    EVENTROUTER.enqueue_request(
-        "run_get_user",
-        server, data["user_id"], "new_user_cb", server.id
-    )
-
-def handle_user_removed_message(server, data, broadcast):
-    if "channel_id" in data: # when we leave
-        channel = server.get_channel(data["channel_id"])
-        user_id = broadcast["user_id"]
-    else: # when someone else leaves
-        channel = server.get_channel(broadcast["channel_id"])
-        user_id = data["user_id"]
-
-    if user_id == server.me.id: # we are leaving the channel
-        channel.unload()
-        server.remove_channel(channel.id)
-    else:
-        channel.remove_user(user_id)
-
-def handle_added_to_team_message(server, data, broadcast):
-    # cannot test but probably this event is only triggered on own user
-    EVENTROUTER.enqueue_request(
-        "run_get_team",
-        data["team_id"], server, "connect_server_team_cb", server.id
-    )
-
-def handle_leave_team_message(server, data, broadcast):
-    # cannot test but probably this event is only triggered on own user
-    team = server.teams.pop(data["team_id"])
-    team.unload()
-
-def handle_status_change_message(server, data, broadcast):
-    # this event seems only to be triggered on own user
-    user_id = data["user_id"]
-
-    if user_id not in server.users:
-        return
-
-    user = server.users[user_id]
-    user.status = data["status"]
-
-    buffer = weechat.current_buffer()
-    channel = server.get_channel_from_buffer(buffer)
-    if channel and user_id in channel.users:
-        channel.update_nicklist_user(user)
-        channel.remove_empty_nick_groups()
-
-    user_dm_channel = server.get_direct_messages_channel(user.id)
-    if user_dm_channel:
-        user_dm_channel.set_status(user.status)
-
-def handle_preferences_changed_message(server, data, broadcast):
-    prefs = json.loads(data["preferences"])
-
-    for pref in prefs:
-        if pref["category"] in ["direct_channel_show", "group_channel_show"]:
-            if pref["value"] == "false":
-                if pref["category"] == "direct_channel_show":
-                    channel = server.get_direct_messages_channel(pref["name"])
-                else:
-                    channel = server.get_channel(pref["name"])
-                if channel:
-                    channel.unload()
-                    server.remove_channel(channel.id)
-                server.closed_channels[pref["name"]] = channel.id if channel else None
-            else:
-                if pref["category"] == "direct_channel_show":
-                    channel_id = server.closed_channels.get(pref["name"])
-                else:
-                    channel_id = pref["name"]
-                if channel_id:
-                    connect_server_team_channel(channel_id, server)
-                if pref["name"] in server.closed_channels:
-                    del server.closed_channels[pref["name"]]
-
-def receive_ws_callback(server_id, data):
-    server = servers[server_id]
-    worker = server.worker
-
-    while True:
-        try:
-            opcode, data = worker.ws.recv_data(control_frame=True)
-        except SSLWantReadError:
-            return weechat.WEECHAT_RC_OK
-        except (WebSocketConnectionClosedException, socket.error) as e:
-            return weechat.WEECHAT_RC_OK
-
-        if opcode == ABNF.OPCODE_PONG:
-            worker.last_pong_time = time.time()
-            server.worker = worker
-            return weechat.WEECHAT_RC_OK
-
-        if data:
-            message = json.loads(data.decode("utf-8"))
-            if "event" in message:
-                handler_function_name = "handle_{}_message".format(message["event"])
-                if handler_function_name not in globals():
-                    return weechat.WEECHAT_RC_OK
-                globals()[handler_function_name](server, message["data"], message["broadcast"])
-
-    return weechat.WEECHAT_RC_OK
-
-EVENTROUTER = EventRouter()
-
-buffered_response_cb = EVENTROUTER.buffered_response_cb
-
-config = Config()
-
-servers = {}
-
-default_emojis = []
-
-REQUEST_TIMEOUT_MS = 30 * 1000
-
-mentions = ["@here", "@channel", "@all"]
-
-WEECHAT_SCRIPT_NAME = "wee_most"
-WEECHAT_SCRIPT_DESCRIPTION = "Mattermost integration"
-WEECHAT_SCRIPT_AUTHOR = "Damien Tardy-Panis <damien.dev@tardypad.me>"
-WEECHAT_SCRIPT_VERSION = "0.3.0"
-WEECHAT_SCRIPT_LICENSE = "GPL3"
-
-weechat.register(
-    WEECHAT_SCRIPT_NAME,
-    WEECHAT_SCRIPT_AUTHOR,
-    WEECHAT_SCRIPT_VERSION,
-    WEECHAT_SCRIPT_LICENSE,
-    WEECHAT_SCRIPT_DESCRIPTION,
-    "shutdown_cb",
-    ""
-)
-
-load_default_emojis()
-config.setup()
-config.read()
-
-if weechat.info_get("auto_connect", "") == '1':
-    for server_id in config.get_value("server", "autoconnect"):
-        connect_server(server_id)
-
-weechat.hook_command(
-    "mattermost",
-    "Mattermost commands",
-    "||".join(["{} {}".format(c.name, c.args) for c in commands]),
-    "\n".join(["{}: {}".format(c.name.rjust(10), c.description) for c in commands]),
-    "||".join(["{} {}".format(c.name, c.completion) for c in commands]),
-    "mattermost_command_cb",
-    ""
-)
-
-weechat.hook_completion("irc_channels", "complete channels for Mattermost", "channel_completion_cb", "")
-weechat.hook_completion("irc_privates", "complete dms/mpdms for Mattermost", "private_completion_cb", "")
-weechat.hook_completion("mattermost_server_commands", "complete server names for Mattermost", "server_completion_cb", "")
-weechat.hook_completion("mattermost_slash_commands", "complete Mattermost slash commands", "slash_command_completion_cb", "")
-weechat.hook_completion("nicks", "complete @-nicks for Mattermost", "nick_completion_cb", "")
-weechat.hook_completion("emojis", "complete :emojis: for Mattermost", "emoji_completion_cb", "")
-weechat.hook_completion("mentions", "complete @-mentions for Mattermost", "mention_completion_cb", "")
-
-weechat.hook_modifier("input_text_for_buffer", "handle_multiline_message_cb", "")
-weechat.hook_signal("buffer_switch", "buffer_switch_cb", "")
-weechat.hook_timer(int(0.2 * 1000), 0, 0, "handle_queued_request_cb", "")
-weechat.hook_timer(60 * 1000, 0, 0, "get_buffer_user_status_cb", "")
-weechat.hook_timer(60 * 1000, 0, 0, "get_direct_message_channels_user_status_cb", "")
-weechat.hook_config("irc.look.server_buffer", "config_server_buffer_cb", "")
-
-weechat.hook_hsignal("mattermost_cursor_insert_post_id", "chat_line_event_cb", "insert_post_id")
-weechat.hook_hsignal("mattermost_cursor_delete", "chat_line_event_cb", "delete")
-weechat.hook_hsignal("mattermost_cursor_reply", "chat_line_event_cb", "reply")
-weechat.hook_hsignal("mattermost_cursor_react", "chat_line_event_cb", "react")
-weechat.hook_hsignal("mattermost_cursor_unreact", "chat_line_event_cb", "unreact")
-weechat.hook_hsignal("mattermost_cursor_file_download", "chat_line_event_cb", "file_download")
-weechat.hook_hsignal("mattermost_cursor_file_open", "chat_line_event_cb", "file_open")
-weechat.hook_hsignal("mattermost_cursor_post_open", "chat_line_event_cb", "post_open")
-
-weechat.key_bind("cursor", {
-    "@chat(python.wee_most.*):d": "hsignal:mattermost_cursor_delete",
-    "@chat(python.wee_most.*):t": "hsignal:mattermost_cursor_reply",
-    "@chat(python.wee_most.*):r": "hsignal:mattermost_cursor_react",
-    "@chat(python.wee_most.*):u": "hsignal:mattermost_cursor_unreact",
-    "@chat(python.wee_most.*):F": "hsignal:mattermost_cursor_file_download",
-    "@chat(python.wee_most.*):f": "hsignal:mattermost_cursor_file_open",
-    "@chat(python.wee_most.*):o": "hsignal:mattermost_cursor_post_open",
-})
-
-def shutdown_cb():
-    for server_id in servers.copy():
-        disconnect_server(server_id)
-
-    try:
-        shutil.rmtree(File.dir_path_tmp)
-    except:
-        weechat.prnt("", weechat.prefix("error") + "Failed to remove temporary directory for files")
-
-    return weechat.WEECHAT_RC_OK
+if weechat.info_get("auto_connect", "") == "1":
+    for server in shared.servers.values():
+        if server.config.autoconnect.value:
+            server.connect()
