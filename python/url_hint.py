@@ -83,6 +83,7 @@ Limitations:
   * will be somewhat useless in merged and zoomed buffers
 
 Version history:
+  0.9 (31 december 2026): escape urls in the title, which is evaluated by WeeChat
   0.8 (21 august 2019): fixed minor issues in url detections and improved code quality
   0.7 (4 august 2019): py3 compatibility
   0.6 (26 june 2017): renamed /url_hint to /url_hint_replace; /url_hint simply prints help now
@@ -117,7 +118,7 @@ else:
     str = unicode
 
 SCRIPT_NAME = "url_hint"
-SCRIPT_VERSION = "0.8"
+SCRIPT_VERSION = "0.9"
 SCRIPT_DOC = re.sub(r" *\\\n *", " ", __doc__.strip())
 
 # the following code constructs a simple but neat regular expression for detecting urls
@@ -464,7 +465,8 @@ def on_buffer_switch(_data, _signal, pointer):      # type: (str, str, str) -> i
 def update_title():                                 # type: () -> None
     if not current_buffer: return
     urls = buffers[current_buffer].urls
-    title = (C[PREFIX] + C[DELIMITER].join(url.url for url in urls) + C[POSTFIX]) if urls else C[NO_URLS_TITLE]     # type: ignore
+    # the title is evaluated by weechat: escape "$" so that urls are displayed as is
+    title = (C[PREFIX] + C[DELIMITER].join(url.url.replace("$", "\\$") for url in urls) + C[POSTFIX]) if urls else C[NO_URLS_TITLE]     # type: ignore
     weechat.window_set_title(to_weechat(title))
 
 RE_REP = re.compile(r"{url(\d+)}", re.I)
