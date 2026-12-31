@@ -104,12 +104,6 @@ SPDX-FileCopyrightText = "2014 tomoe-mami/singalaut <rumia.youkai.of.dusk@gmail.
 SPDX-License-Identifier = "WTFPL"
 
 [[annotations]]
-path = "perl/amarok2.pl"
-precedence = "override"
-SPDX-FileCopyrightText = "2009-2012 Nils Görs <weechatter@arcor.de>"
-SPDX-License-Identifier = "GPL-3.0-or-later"
-
-[[annotations]]
 path = "perl/audacious.pl"
 precedence = "override"
 SPDX-FileCopyrightText = "2006 DeltaS4 <deltas4@gmail.com>"
