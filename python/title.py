@@ -22,6 +22,9 @@
 # (this script requires WeeChat 0.3.0 or newer)
 #
 # History:
+# 2026-12-31, Sébastien Helleu <flashcode@flashtux.org>
+#     version 0.10, escape buffer names in the title, which is evaluated
+#     by WeeChat
 # 2016-03-31, devkev
 #     version 0.9, Make hotlist optional
 # 2016-05-01, Ferus
@@ -46,7 +49,7 @@ import weechat as w
 
 SCRIPT_NAME    = "title"
 SCRIPT_AUTHOR  = "xt <xt@bash.no>"
-SCRIPT_VERSION = "0.9"
+SCRIPT_VERSION = "0.10"
 SCRIPT_LICENSE = "GPL3"
 SCRIPT_DESC    = "Set screen title to current buffer name + hotlist items with configurable priority level"
 
@@ -73,6 +76,11 @@ hooks = (
 )
 
 
+def get_buffer_name(buf, prop):
+    ''' Return a buffer name, with "$" escaped because the title is evaluated. '''
+    return w.buffer_get_string(buf, prop).replace('$', '\\$')
+
+
 def update_title(data, signal, signal_data):
     ''' The callback that adds title. '''
 
@@ -82,9 +90,9 @@ def update_title(data, signal, signal_data):
     # current buffer
     title += w.config_get_plugin('current_buffer_prefix')
     if w.config_get_plugin('short_name') == 'on':
-        title += w.buffer_get_string(w.current_buffer(), 'short_name')
+        title += get_buffer_name(w.current_buffer(), 'short_name')
     else:
-        title += w.buffer_get_string(w.current_buffer(), 'name')
+        title += get_buffer_name(w.current_buffer(), 'name')
     title += w.config_get_plugin('current_buffer_suffix')
 
     if w.config_get_plugin('show_hotlist') == 'on':
@@ -100,7 +108,7 @@ def update_title(data, signal, signal_data):
             if priority >= int(w.config_get_plugin('title_priority')):
                 number = w.infolist_integer(hotlist, 'buffer_number')
                 thebuffer = w.infolist_pointer(hotlist, 'buffer_pointer')
-                name = w.buffer_get_string(thebuffer, 'short_name')
+                name = get_buffer_name(thebuffer, 'short_name')
                 title += ' {0}{1}{2}{3}{4}{5}{6}'.format(pnumber, \
                     number, snumber, separator, pname, name, sname)
         w.infolist_free(hotlist)
